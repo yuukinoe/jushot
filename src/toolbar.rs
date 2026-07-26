@@ -7,14 +7,14 @@ const GAP: f64 = 6.0;
 const PAD: f64 = 8.0;
 
 const BUTTONS: &[(&str, &str)] = &[
-    ("save", "Zapisz"),
-    ("copy", "Kopiuj"),
+    ("save", "Save"),
+    ("copy", "Copy"),
     ("rect", "▭ Rect"),
-    ("arrow", "↗ Strza"),
+    ("arrow", "↗ Arrow"),
     ("blur", "▦ Blur"),
-    ("text", "T Tekst"),
-    ("done", "✓ Gotowe"),
-    ("cancel", "✕ Anuluj"),
+    ("text", "T Text"),
+    ("done", "✓ Ready"),
+    ("cancel", "✕ Cancel"),
 ];
 
 /// Computes button hitboxes in *global logical* coordinates, anchored just
@@ -134,11 +134,11 @@ pub const PALETTE_HANDLE_ID: &str = "drag";
 
 const PALETTE_BUTTONS: &[(&str, &str)] = &[
     (PALETTE_HANDLE_ID, "⋮⋮"),
-    ("sel", "◇ Zaznacz"),
-    ("rect", "▭ Rect"),
-    ("arrow", "↗ Strza"),
+    ("sel", "◇ Select"),
+    ("rect", "▭ Rectangle"),
+    ("arrow", "↗ Arrow"),
     ("blur", "▦ Blur"),
-    ("text", "T Tekst"),
+    ("text", "T Text"),
 ];
 
 const HANDLE_W: f64 = 22.0;

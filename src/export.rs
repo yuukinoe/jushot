@@ -286,11 +286,11 @@ fn copy_clipboard(img: &RgbaImage) {
     }
     // wl-copy forks and detaches internally to keep serving the clipboard,
     // so we don't need to wait() on it here.
-    notify("Skopiowano zrzut do schowka");
+    notify("Copied to clipboard");
 }
 
 fn notify(msg: &str) {
     let _ = Command::new("notify-send")
-        .args(["Zrzut ekranu", msg])
+        .args(["Screenshot", msg])
         .spawn();
 }
