@@ -11,37 +11,242 @@ mod overlay;
 mod state;
 mod toolbar;
 
-use anyhow::Result;
+mod profiling {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    struct ProfileClock {
+        started: Instant,
+        previous: Instant,
+    }
+
+    static CLOCK: OnceLock<Mutex<ProfileClock>> = OnceLock::new();
+
+    pub fn init() {
+        if enabled() {
+            let now = Instant::now();
+            let _ = CLOCK.set(Mutex::new(ProfileClock {
+                started: now,
+                previous: now,
+            }));
+            eprintln!("jushot profile: +   0.000 ms | total    0.000 ms | process main");
+        }
+    }
+
+    pub fn mark(stage: &str) {
+        if let Some(clock) = CLOCK.get() {
+            let now = Instant::now();
+            let mut clock = clock.lock().expect("profile clock poisoned");
+            eprintln!(
+                "jushot profile: +{:8.3} ms | total {:8.3} ms | {stage}",
+                now.duration_since(clock.previous).as_secs_f64() * 1000.0,
+                now.duration_since(clock.started).as_secs_f64() * 1000.0,
+            );
+            clock.previous = now;
+        }
+    }
+
+    pub fn reset(stage: &str) {
+        if let Some(clock) = CLOCK.get() {
+            let now = Instant::now();
+            let mut clock = clock.lock().expect("profile clock poisoned");
+            clock.started = now;
+            clock.previous = now;
+            eprintln!("jushot profile: +   0.000 ms | total    0.000 ms | {stage}");
+        }
+    }
+
+    pub fn enabled() -> bool {
+        std::env::var_os("JUSHOT_PROFILE").is_some()
+    }
+}
+
+use anyhow::{Context, Result};
 use gtk::prelude::*;
 use state::AppState;
 use std::cell::RefCell;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const APP_ID: &str = "com.jukis.hyprshot-rs";
+const APP_ID: &str = "com.jukis.jushot";
+const RESIDENT_ARG: &str = "--resident";
+const QUIT_ARG: &str = "--quit";
+static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
-    // Capture *before* starting GTK: we want one atomic snapshot of every
-    // output, taken before our own overlay windows exist.
-    let monitors = capture::get_monitors()?;
-    if monitors.is_empty() {
-        anyhow::bail!("hyprctl reported no monitors");
+    profiling::init();
+    if std::env::args_os().any(|arg| arg == RESIDENT_ARG) {
+        return run_resident();
     }
-    let full_image = capture::capture_all_outputs()?;
+    if std::env::args_os().any(|arg| arg == QUIT_ARG) {
+        return quit_resident();
+    }
 
-    let state = Rc::new(RefCell::new(AppState::new(monitors, full_image)));
+    activate_or_start_resident()
+}
 
+fn quit_resident() -> Result<()> {
     let app = gtk::Application::builder().application_id(APP_ID).build();
+    app.register(None::<&gtk::gio::Cancellable>)?;
+    if app.is_remote() {
+        app.activate_action("quit", None);
+        // A registered remote GApplication normally expects to enter
+        // g_application_run(). This tiny one-shot client exits immediately,
+        // so leave cleanup to the process instead of producing a GLib warning.
+        std::mem::forget(app);
+    }
+    Ok(())
+}
 
+fn activate_or_start_resident() -> Result<()> {
+    let app = gtk::Application::builder().application_id(APP_ID).build();
+    profiling::mark("GTK application created");
+    app.register(None::<&gtk::gio::Cancellable>)?;
+    profiling::mark("application registered");
+    if app.is_remote() {
+        app.activate();
+        profiling::mark("resident process activated");
+        // See quit_resident(): this client intentionally never enters the GTK
+        // main loop and the process is about to exit.
+        std::mem::forget(app);
+        return Ok(());
+    }
+
+    // This short-lived client temporarily owns APP_ID after registration.
+    // Drop it before starting the resident process so the latter can become
+    // the primary GTK application.
+    drop(app);
+
+    // AppImage sets APPIMAGE to the original bundle. Starting that path gives
+    // the resident process its own mount lifetime; spawning current_exe()
+    // would point inside the short-lived client's mount.
+    let executable = match std::env::var_os("APPIMAGE") {
+        Some(appimage) => appimage.into(),
+        None => std::env::current_exe().context("failed to locate the jushot executable")?,
+    };
+    let mut command = Command::new(executable);
+    command
+        .arg(RESIDENT_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if profiling::enabled() {
+        command.stderr(Stdio::inherit());
+    } else {
+        command.stderr(Stdio::null());
+    }
+    command
+        .spawn()
+        .context("failed to start the resident jushot process")?;
+    profiling::mark("resident process spawned");
+    Ok(())
+}
+
+fn run_resident() -> Result<()> {
+    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let quit = gtk::gio::SimpleAction::new("quit", None);
     {
-        let state = state.clone();
-        app.connect_activate(move |app| {
-            overlay::build_windows(app, state.clone());
+        let app = app.clone();
+        quit.connect_activate(move |_, _| {
+            close_all_windows();
+            app.quit();
         });
     }
+    app.add_action(&quit);
 
-    // No args of our own -- avoid GTK trying to parse CLI args meant for us.
+    let session_active = &SESSION_ACTIVE;
+    app.connect_activate(move |app| {
+        if session_active.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        profiling::reset("capture activation received");
+        if let Err(error) = start_capture_session(app) {
+            eprintln!("jushot: {error:#}");
+            close_all_windows();
+            session_active.store(false, Ordering::SeqCst);
+        }
+    });
+
+    app.register(None::<&gtk::gio::Cancellable>)?;
+    if app.is_remote() {
+        app.activate();
+        return Ok(());
+    }
+
+    // Keep the primary process alive after all overlay windows are closed.
+    // GTK/GDK, themes and Wayland globals stay warm for the next invocation.
+    let _hold = app.hold();
+    let _ = gtk::gdk::Display::default();
+    profiling::mark("resident GTK/GDK process ready");
+
     let empty: [&str; 0] = [];
     app.run_with_args(&empty);
-
     Ok(())
+}
+
+fn start_capture_session(app: &gtk::Application) -> Result<()> {
+    // Capture before presenting the actual overlay so it cannot capture
+    // itself. Only the tiny calibration markers are visible at this point.
+    let monitors = capture::get_monitors()?;
+    profiling::mark("monitor layout read");
+    if monitors.is_empty() {
+        anyhow::bail!("Wayland reported no monitors");
+    }
+    const MARKER_LEFT: i32 = 0;
+
+    let markers = overlay::show_calibration_markers(app, &monitors, MARKER_LEFT);
+    profiling::mark("calibration markers visible");
+    let capture = capture::capture_all_outputs(&monitors);
+    profiling::mark("all outputs captured");
+    let mut full_image = capture?;
+    capture::calibrate_monitor_channels(
+        &mut full_image,
+        &monitors,
+        MARKER_LEFT,
+        overlay::CALIBRATION_MARKER_SIZE,
+    )?;
+    profiling::mark("monitor channels calibrated");
+    capture::repair_calibration_markers(
+        &mut full_image,
+        &monitors,
+        MARKER_LEFT,
+        overlay::CALIBRATION_MARKER_SIZE,
+    );
+    profiling::mark("calibration marker pixels repaired");
+
+    let state = Rc::new(RefCell::new(AppState::new(monitors, full_image)));
+    profiling::mark("application state created");
+
+    overlay::build_windows(app, state.clone(), markers);
+    profiling::mark("overlay windows presented");
+
+    if std::env::var_os("JUSHOT_PROFILE_REPEAT").is_some()
+        && !PROFILE_REPEAT_USED.swap(true, Ordering::SeqCst)
+    {
+        let app = app.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+            finish_session(&state);
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(20), move || {
+                app.activate();
+            });
+        });
+    }
+    Ok(())
+}
+
+pub fn finish_session(state: &Rc<RefCell<AppState>>) {
+    // AppState stores DrawingAreas so it can redraw all monitors. Clear that
+    // list before destroying the windows to break the widget/state Rc cycle.
+    state.borrow_mut().redraw_areas.clear();
+    overlay::recycle_session_windows();
+    SESSION_ACTIVE.store(false, Ordering::SeqCst);
+    profiling::mark("session closed; resident process remains ready");
+}
+
+fn close_all_windows() {
+    let app = gtk::Application::default();
+    for window in app.windows() {
+        window.close();
+    }
 }

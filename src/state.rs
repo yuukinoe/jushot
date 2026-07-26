@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use image::RgbaImage;
 
-/// A single Hyprland output, as reported by `hyprctl monitors -j`.
+/// A single Wayland output reported by the compositor.
 /// x/y/width/height are in Hyprland's "logical" layout space (before
 /// dividing by scale for width/height -- see notes in capture.rs).
 #[derive(Debug, Clone)]
@@ -69,11 +69,12 @@ pub struct ToolbarButton {
 
 pub struct AppState {
     pub monitors: Vec<Monitor>,
-    /// Merged screenshot of the whole layout, in *physical* pixels,
-    /// exactly as produced by `grim`.
+    /// Merged screenshot of the whole layout as produced by libwayshot.
     pub full_image: RgbaImage,
     /// Pixel-space origin of `full_image`, see `capture::canvas_origin`.
     pub pixel_origin: (f64, f64),
+    /// Uniform logical-to-pixel scale used by libwayshot's merged canvas.
+    pub pixel_scale: f64,
     pub selection: Option<GlobalRect>,
     pub drag_start: Option<(f64, f64)>,
     pub drag_current: Option<(f64, f64)>,
@@ -115,11 +116,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(monitors: Vec<Monitor>, full_image: RgbaImage) -> Self {
         let pixel_origin = crate::capture::canvas_origin(&monitors);
+        let pixel_scale = crate::capture::canvas_scale(&monitors);
         let palette_buttons = crate::toolbar::layout_palette_buttons();
         Self {
             monitors,
             full_image,
             pixel_origin,
+            pixel_scale,
             selection: None,
             drag_start: None,
             drag_current: None,

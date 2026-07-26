@@ -20,52 +20,60 @@ pub enum Action {
 
 /// Crops this monitor's slice out of the merged screenshot and wraps it as a
 /// GTK texture, for display in that monitor's overlay window.
-pub fn crop_monitor_texture(full: &RgbaImage, mon: &Monitor, origin: (f64, f64)) -> gdk::Texture {
-    let (px, py, pw, ph) = monitor_pixel_rect(mon, origin);
+pub struct MonitorTextureData {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+pub fn crop_monitor_texture_data(
+    full: &RgbaImage,
+    mon: &Monitor,
+    origin: (f64, f64),
+    canvas_scale: f64,
+) -> MonitorTextureData {
+    let (px, py, pw, ph) = monitor_pixel_rect(mon, origin, canvas_scale);
     let cx = px.clamp(0, full.width() as i64) as u32;
     let cy = py.clamp(0, full.height() as i64) as u32;
     let cw = (pw as u32).min(full.width().saturating_sub(cx)).max(1);
     let ch = (ph as u32).min(full.height().saturating_sub(cy)).max(1);
 
     let sub = image::imageops::crop_imm(full, cx, cy, cw, ch).to_image();
-    let bytes = glib::Bytes::from_owned(sub.into_raw());
+    MonitorTextureData {
+        width: cw,
+        height: ch,
+        pixels: sub.into_raw(),
+    }
+}
+
+pub fn texture_from_monitor_data(data: MonitorTextureData) -> gdk::Texture {
+    let bytes = glib::Bytes::from_owned(data.pixels);
     let texture = gdk::MemoryTexture::new(
-        cw as i32,
-        ch as i32,
+        data.width as i32,
+        data.height as i32,
         gdk::MemoryFormat::R8g8b8a8,
         &bytes,
-        (cw * 4) as usize,
+        (data.width * 4) as usize,
     );
     texture.upcast()
 }
 
-/// Finishes the session: bakes annotations into the selected pixel region
-/// and performs the requested action, then exits the process (which tears
-/// down every overlay window at once).
+/// Finishes the session, performs the requested action and returns the
+/// resident process to its warm idle state.
 pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
     if matches!(action, Action::Cancel) {
-        std::process::exit(0);
+        crate::finish_session(state);
+        return;
     }
 
     let st = state.borrow();
     let Some(sel) = st.selection else {
-        std::process::exit(0);
+        drop(st);
+        crate::finish_session(state);
+        return;
     };
 
-    // Use the scale of whichever monitor contains the selection's top-left
-    // corner. For a selection entirely within one monitor (the common case)
-    // this is exact; for one spanning a scale boundary it's an approximation.
-    let scale = st
-        .monitors
-        .iter()
-        .find(|m| {
-            sel.0 >= m.x as f64
-                && sel.0 < m.x as f64 + m.logical_width()
-                && sel.1 >= m.y as f64
-                && sel.1 < m.y as f64 + m.logical_height()
-        })
-        .map(|m| m.scale)
-        .unwrap_or(1.0);
+    let scale = st.pixel_scale;
 
     let full_w = st.full_image.width() as i64;
     let full_h = st.full_image.height() as i64;
@@ -97,7 +105,7 @@ pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
     }
 
     drop(st);
-    std::process::exit(0);
+    crate::finish_session(state);
 }
 
 fn global_to_crop(g: (f64, f64), scale: f64, origin: (f64, f64), cx: u32, cy: u32) -> (i32, i32) {

@@ -7,6 +7,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, DrawingArea, Overlay, Picture};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -20,36 +21,175 @@ const PALETTE: [(f64, f64, f64); 6] = [
 ];
 
 const CLICK_THRESHOLD: f64 = 6.0;
+pub const CALIBRATION_MARKER_SIZE: i32 = 12;
+
+thread_local! {
+    static RECYCLED_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
+    static SESSION_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
+    static SESSION_KEYS: RefCell<Vec<(ApplicationWindow, gtk::EventControllerKey)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub fn show_calibration_markers(
+    app: &Application,
+    monitors: &[crate::state::Monitor],
+    left_margin: i32,
+) -> Vec<ApplicationWindow> {
+    let mut windows = Vec::with_capacity(monitors.len());
+    let completed_ticks = Rc::new(Cell::new(0usize));
+    let mut recycled = RECYCLED_WINDOWS.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+    if recycled.len() != monitors.len() {
+        for window in recycled.drain(..) {
+            window.close();
+        }
+    }
+    let mut recycled = recycled.into_iter();
+
+    for monitor in monitors {
+        let window = recycled.next().unwrap_or_else(|| {
+            let window = ApplicationWindow::new(app);
+            window.init_layer_shell();
+            window
+        });
+        window.set_layer(Layer::Overlay);
+        window.set_anchor(Edge::Left, true);
+        window.set_anchor(Edge::Right, false);
+        window.set_anchor(Edge::Top, true);
+        window.set_anchor(Edge::Bottom, false);
+        window.set_margin(Edge::Left, left_margin);
+        window.set_margin(Edge::Top, 0);
+        window.set_exclusive_zone(-1);
+        window.set_keyboard_mode(KeyboardMode::None);
+        window.set_default_size(CALIBRATION_MARKER_SIZE, CALIBRATION_MARKER_SIZE);
+
+        if let Some(display) = gdk::Display::default() {
+            let gmonitors = display.monitors();
+            for i in 0..gmonitors.n_items() {
+                if let Some(obj) = gmonitors.item(i) {
+                    if let Ok(gmon) = obj.downcast::<gdk::Monitor>() {
+                        if gmon.connector().as_deref() == Some(monitor.name.as_str()) {
+                            window.set_monitor(&gmon);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let marker = DrawingArea::new();
+        marker.set_content_width(CALIBRATION_MARKER_SIZE);
+        marker.set_content_height(CALIBRATION_MARKER_SIZE);
+        marker.set_draw_func(|_, cr, _, _| {
+            cr.set_source_rgb(1.0, 0.0, 0.0);
+            let _ = cr.paint();
+        });
+        {
+            let completed_ticks = completed_ticks.clone();
+            marker.connect_realize(move |marker| {
+                if let Some(frame_clock) = marker.frame_clock() {
+                    let completed_ticks = completed_ticks.clone();
+                    let reported = Cell::new(false);
+                    frame_clock.connect_after_paint(move |_| {
+                        if !reported.replace(true) {
+                            completed_ticks.set(completed_ticks.get() + 1);
+                        }
+                    });
+                }
+            });
+        }
+        window.set_child(Some(&marker));
+        window.present();
+        windows.push(window);
+    }
+
+    crate::profiling::mark("calibration marker windows presented");
+    settle_calibration_frames(&completed_ticks, windows.len());
+    crate::profiling::mark("calibration marker frame wait finished");
+    windows
+}
+
+fn settle_calibration_frames(completed_ticks: &Cell<usize>, expected: usize) {
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    while completed_ticks.get() < expected && std::time::Instant::now() < deadline {
+        while context.pending() {
+            context.iteration(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 
 /// Creates one layer-shell overlay window per monitor. All windows share the
 /// same `AppState`, which is what keeps a selection dragged across a monitor
 /// boundary coherent -- see the comment on `AppState::pointer_down` for why
 /// this doesn't use GTK's built-in drag gesture.
-pub fn build_windows(app: &Application, state: Rc<RefCell<AppState>>) {
+pub fn build_windows(
+    app: &Application,
+    state: Rc<RefCell<AppState>>,
+    calibration_windows: Vec<ApplicationWindow>,
+) {
     let count = state.borrow().monitors.len();
+    debug_assert_eq!(calibration_windows.len(), count);
+    let texture_data = {
+        let st = state.borrow();
+        let full_image = &st.full_image;
+        let monitors = &st.monitors;
+        let pixel_origin = st.pixel_origin;
+        let pixel_scale = st.pixel_scale;
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = monitors
+                .iter()
+                .map(|monitor| {
+                    scope.spawn(move || {
+                        export::crop_monitor_texture_data(
+                            full_image,
+                            monitor,
+                            pixel_origin,
+                            pixel_scale,
+                        )
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().expect("monitor texture worker panicked"))
+                .collect::<Vec<_>>()
+        })
+    };
+    crate::profiling::mark("monitor images cropped");
+    let textures = texture_data
+        .into_iter()
+        .map(export::texture_from_monitor_data);
     let mut windows = Vec::with_capacity(count);
-    for idx in 0..count {
-        windows.push(build_window(app, state.clone(), idx));
+    let mut key_controllers = Vec::with_capacity(count);
+    for (idx, (window, texture)) in calibration_windows.into_iter().zip(textures).enumerate() {
+        let (window, keys) = build_window(app, state.clone(), idx, window, texture);
+        key_controllers.push((window.clone(), keys));
+        windows.push(window);
     }
     // Give the first monitor keyboard focus by default; it'll transfer to
     // whichever monitor the cursor moves onto (see enter/leave below).
     if let Some(first) = windows.first() {
         first.set_keyboard_mode(KeyboardMode::Exclusive);
     }
+    SESSION_WINDOWS.with(|session| *session.borrow_mut() = windows);
+    SESSION_KEYS.with(|keys| *keys.borrow_mut() = key_controllers);
 }
 
 fn build_window(
     app: &Application,
     state: Rc<RefCell<AppState>>,
     mon_idx: usize,
-) -> ApplicationWindow {
-    let window = ApplicationWindow::new(app);
-    window.init_layer_shell();
+    window: ApplicationWindow,
+    texture: gdk::Texture,
+) -> (ApplicationWindow, gtk::EventControllerKey) {
+    debug_assert_eq!(window.application().as_ref(), Some(app));
     window.set_layer(Layer::Overlay);
     window.set_anchor(Edge::Left, true);
     window.set_anchor(Edge::Right, true);
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Bottom, true);
+    window.set_margin(Edge::Left, 0);
+    window.set_margin(Edge::Top, 0);
     window.set_exclusive_zone(-1);
     // Keyboard focus follows the cursor (see the enter/leave handlers
     // below) rather than being pinned to one window the whole time -- so
@@ -58,7 +198,7 @@ fn build_window(
     window.set_keyboard_mode(KeyboardMode::None);
 
     // Bind the layer surface to a specific physical output by matching the
-    // connector name (e.g. "DP-4") against hyprctl's monitor name.
+    // connector name (e.g. "DP-4") against the Wayland output name.
     let mon_name = state.borrow().monitors[mon_idx].name.clone();
     if let Some(display) = gdk::Display::default() {
         let gmonitors = display.monitors();
@@ -73,12 +213,6 @@ fn build_window(
             }
         }
     }
-
-    let texture = {
-        let st = state.borrow();
-        let mon = &st.monitors[mon_idx];
-        export::crop_monitor_texture(&st.full_image, mon, st.pixel_origin)
-    };
 
     let picture = Picture::for_paintable(&texture);
     picture.set_can_shrink(false);
@@ -106,7 +240,7 @@ fn build_window(
     state.borrow_mut().redraw_areas.push(drawing_area.clone());
 
     setup_pointer(&drawing_area, &window, state.clone(), mon_idx);
-    setup_keys(&window, state.clone());
+    let keys = setup_keys(&window, state.clone());
 
     window.present();
 
@@ -118,7 +252,22 @@ fn build_window(
         });
     }
 
-    window
+    (window, keys)
+}
+
+pub fn recycle_session_windows() {
+    SESSION_KEYS.with(|keys| {
+        for (window, controller) in std::mem::take(&mut *keys.borrow_mut()) {
+            window.remove_controller(&controller);
+        }
+    });
+    let windows = SESSION_WINDOWS.with(|session| std::mem::take(&mut *session.borrow_mut()));
+    for window in &windows {
+        window.set_keyboard_mode(KeyboardMode::None);
+        window.set_visible(false);
+        window.set_child(None::<&gtk::Widget>);
+    }
+    RECYCLED_WINDOWS.with(|pool| *pool.borrow_mut() = windows);
 }
 
 fn to_global(state: &AppState, mon_idx: usize, lx: f64, ly: f64) -> (f64, f64) {
@@ -310,7 +459,7 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
     }
 }
 
-fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) {
+fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::EventControllerKey {
     let controller = gtk::EventControllerKey::new();
     controller.connect_key_pressed(move |_c, key, _code, _mods| {
         let mut st = state.borrow_mut();
@@ -373,7 +522,8 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) {
         st.redraw_all();
         glib::Propagation::Proceed
     });
-    window.add_controller(controller);
+    window.add_controller(controller.clone());
+    controller
 }
 
 fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_idx: usize) {

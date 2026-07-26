@@ -1,212 +1,409 @@
 use crate::state::Monitor;
 use anyhow::{bail, Context, Result};
 use image::RgbaImage;
-use serde::Deserialize;
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use libwayshot::reexport::Transform;
+use libwayshot::WayshotConnection;
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const HYPRCTL_TIMEOUT: Duration = Duration::from_secs(2);
-const GRIM_TIMEOUT: Duration = Duration::from_secs(8);
-const GRIM_ATTEMPTS: usize = 3;
+const WAYSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Deserialize)]
-struct HyprMonitorJson {
-    name: String,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    scale: f64,
-    #[serde(default)]
-    transform: i32,
-}
-
-/// Reads `hyprctl monitors -j` and returns the monitor layout.
+/// Reads the monitor layout directly from Wayland.
 pub fn get_monitors() -> Result<Vec<Monitor>> {
-    let output = command_output_timeout("hyprctl", &["monitors", "-j"], HYPRCTL_TIMEOUT)
-        .context("failed to run `hyprctl monitors -j` -- is Hyprland running?")?;
+    let connection = WayshotConnection::new().context("failed to query outputs through Wayland")?;
+    crate::profiling::mark("monitor Wayland connection created");
 
-    if !output.status.success() {
-        bail!("hyprctl exited with a non-zero status");
-    }
+    Ok(connection
+        .get_all_outputs()
+        .iter()
+        .map(|output| {
+            let physical = output.physical_size();
+            let logical = output.logical_size();
+            let position = output.logical_position();
+            let transform = transform_number(output.transform);
+            let rotated = matches!(transform, 1 | 3 | 5 | 7);
+            let scale = if rotated {
+                physical.width as f64 / logical.height.max(1) as f64
+            } else {
+                physical.width as f64 / logical.width.max(1) as f64
+            };
 
-    let parsed: Vec<HyprMonitorJson> =
-        serde_json::from_slice(&output.stdout).context("failed to parse hyprctl monitors JSON")?;
-
-    Ok(parsed
-        .into_iter()
-        .map(|m| Monitor {
-            name: m.name,
-            x: m.x,
-            y: m.y,
-            width: m.width,
-            height: m.height,
-            scale: m.scale,
-            transform: m.transform,
+            Monitor {
+                name: output.name.clone(),
+                x: position.x,
+                y: position.y,
+                width: physical.width as i32,
+                height: physical.height as i32,
+                scale,
+                transform,
+            }
         })
         .collect())
 }
 
-/// Runs `grim` with no arguments, which captures *all* outputs in a single
-/// atomic frame, composited into one image according to the compositor's
-/// layout. This is what guarantees nothing "shifts" between monitors --
-/// it's one snapshot, not N separate ones.
-///
-/// NOTE on coordinates: grim lays the merged image out in physical pixels,
-/// with each output's block placed at (round(mon.x * mon.scale),
-/// round(mon.y * mon.scale)) and sized (mon.width, mon.height) -- mon.width/
-/// height from hyprctl are already physical pixel counts. This matches the
-/// convention used by hyprshot/hyprpicker-style tooling. Mixed-scale setups
-/// are supported by this formula; the one thing we simplify later on is
-/// which single monitor's scale to use when mapping a selection that spans
-/// more than one monitor back to pixel space (see export.rs).
-pub fn capture_all_outputs() -> Result<RgbaImage> {
-    // PPM is uncompressed: grim doesn't spend time deflating it, and we
-    // don't spend time inflating it back -- for a merged image spanning 4
-    // monitors that's a meaningful chunk of the "why does this take a
-    // couple seconds" time. image::load_from_memory autodetects the format
-    // from the P6 magic bytes.
-    let mut output = None;
-    for attempt in 1..=GRIM_ATTEMPTS {
-        match command_output_timeout("grim", &["-t", "ppm", "-"], GRIM_TIMEOUT) {
-            Ok(captured) => {
-                output = Some(captured);
-                break;
-            }
-            Err(err) if attempt == GRIM_ATTEMPTS => {
-                return Err(err).context(format!(
-                    "grim did not produce a screenshot after {GRIM_ATTEMPTS} attempts"
-                ));
-            }
-            Err(err) => {
-                eprintln!(
-                    "warning: grim attempt {attempt}/{GRIM_ATTEMPTS} failed: {err}; retrying"
-                );
-            }
-        }
+fn transform_number(transform: Transform) -> i32 {
+    match transform {
+        Transform::Normal => 0,
+        Transform::_90 => 1,
+        Transform::_180 => 2,
+        Transform::_270 => 3,
+        Transform::Flipped => 4,
+        Transform::Flipped90 => 5,
+        Transform::Flipped180 => 6,
+        Transform::Flipped270 => 7,
+        _ => 0,
     }
-    let output = output.context("grim retry loop ended without an output")?;
-
-    if !output.status.success() {
-        bail!("grim failed: {}", String::from_utf8_lossy(&output.stderr));
-    }
-
-    let img = image::load_from_memory(&output.stdout)
-        .context("failed to decode grim's PPM output")?
-        .to_rgba8();
-
-    Ok(img)
 }
 
-/// grim's merged canvas doesn't start at global (0,0) -- it starts at the
-/// top-left of the *bounding box* of all outputs. If any monitor sits at a
-/// negative x/y (extremely common: e.g. a shorter monitor vertically
-/// centered against a taller one uses a negative y offset), pixel (0,0) in
-/// the merged image corresponds to that negative coordinate, not to
-/// whichever monitor happens to be at logical (0,0). Every monitor's slice
-/// must be offset by this origin, or everything below/right of the
-/// bounding-box corner ends up shifted.
+/// Captures the complete output layout through one libwayshot session.
+/// Hyprland 0.54 can lose completion events when several ext-image-copy
+/// sessions run concurrently, so the reliable path deliberately keeps the
+/// compositor-facing capture sequential.
+pub fn capture_all_outputs(_monitors: &[Monitor]) -> Result<RgbaImage> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let result = (|| {
+            let connection =
+                WayshotConnection::new().context("failed to connect libwayshot to Wayland")?;
+            connection
+                .screenshot_all(false)
+                .context("libwayshot failed to capture all outputs")
+                .map(|image| image.into_rgba8())
+        })();
+        let _ = sender.send(result);
+    });
+
+    match receiver.recv_timeout(WAYSHOT_TIMEOUT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            bail!(
+                "libwayshot capture timed out after {:.1}s",
+                WAYSHOT_TIMEOUT.as_secs_f64()
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("libwayshot capture worker stopped unexpectedly")
+        }
+    }
+}
+
+#[cfg(test)]
+fn assemble_output_canvas(
+    monitors: &[Monitor],
+    captures: Vec<Option<RgbaImage>>,
+) -> Result<RgbaImage> {
+    let origin = canvas_origin(monitors);
+    let scale = canvas_scale(monitors);
+    let rects: Vec<_> = monitors
+        .iter()
+        .map(|monitor| monitor_pixel_rect(monitor, origin, scale))
+        .collect();
+    let canvas_width = rects
+        .iter()
+        .map(|(x, _, width, _)| x + width)
+        .max()
+        .unwrap_or(0)
+        .max(1) as u32;
+    let canvas_height = rects
+        .iter()
+        .map(|(_, y, _, height)| y + height)
+        .max()
+        .unwrap_or(0)
+        .max(1) as u32;
+    let mut canvas = RgbaImage::new(canvas_width, canvas_height);
+
+    for ((monitor, capture), (x, y, width, height)) in monitors.iter().zip(captures).zip(rects) {
+        let capture =
+            capture.with_context(|| format!("missing completed capture for {}", monitor.name))?;
+        let expected_width = width.max(1) as u32;
+        let expected_height = height.max(1) as u32;
+        if capture.width() == expected_width && capture.height() == expected_height {
+            image::imageops::replace(&mut canvas, &capture, x, y);
+        } else {
+            let resized = image::imageops::resize(
+                &capture,
+                expected_width,
+                expected_height,
+                image::imageops::FilterType::Triangle,
+            );
+            image::imageops::replace(&mut canvas, &resized, x, y);
+        }
+    }
+    crate::profiling::mark("test screenshots assembled");
+    Ok(canvas)
+}
+
+/// libwayshot renders the logical output layout at one uniform scale: the
+/// largest scale factor among the captured outputs.
+pub fn canvas_scale(monitors: &[Monitor]) -> f64 {
+    monitors
+        .iter()
+        .map(|monitor| monitor.scale)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .fold(1.0, f64::max)
+}
+
+/// Pixel origin of libwayshot's merged output canvas.
 pub fn canvas_origin(monitors: &[Monitor]) -> (f64, f64) {
-    let min_x = monitors
-        .iter()
-        .map(|m| m.x as f64 * m.scale)
-        .fold(f64::INFINITY, f64::min);
-    let min_y = monitors
-        .iter()
-        .map(|m| m.y as f64 * m.scale)
-        .fold(f64::INFINITY, f64::min);
-    (min_x, min_y)
+    let scale = canvas_scale(monitors);
+    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0) as f64;
+    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0) as f64;
+    (min_x * scale, min_y * scale)
 }
 
 /// Pixel-space rect (top-left x, y, width, height) for a monitor within the
 /// merged `full_image`, relative to `origin` (see `canvas_origin`).
 ///
 /// NOTE on `transform`: for a monitor rotated 90/270 degrees (Hyprland
-/// transform values 1, 3, 5, 7), the block grim reserves for it in the
-/// merged canvas is oriented after rotation. This is not fully verified
+/// transform values 1, 3, 5, 7), its block in the merged canvas is oriented
+/// after rotation. This is not fully verified
 /// against real hardware (see README) -- if a rotated monitor is still
 /// off after this fix, this swap is the first place to check.
-pub fn monitor_pixel_rect(mon: &Monitor, origin: (f64, f64)) -> (i64, i64, i64, i64) {
-    let px = (mon.x as f64 * mon.scale - origin.0).round() as i64;
-    let py = (mon.y as f64 * mon.scale - origin.1).round() as i64;
+pub fn monitor_pixel_rect(
+    mon: &Monitor,
+    origin: (f64, f64),
+    canvas_scale: f64,
+) -> (i64, i64, i64, i64) {
+    let px = (mon.x as f64 * canvas_scale - origin.0).round() as i64;
+    let py = (mon.y as f64 * canvas_scale - origin.1).round() as i64;
     let rotated = matches!(mon.transform, 1 | 3 | 5 | 7);
-    let (w, h) = if rotated {
-        (mon.height as i64, mon.width as i64)
+    let (physical_width, physical_height) = if rotated {
+        (mon.height, mon.width)
     } else {
-        (mon.width as i64, mon.height as i64)
+        (mon.width, mon.height)
     };
+    let w = (physical_width as f64 / mon.scale * canvas_scale).round() as i64;
+    let h = (physical_height as f64 / mon.scale * canvas_scale).round() as i64;
     (px, py, w, h)
 }
 
-fn command_output_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn `{}`", format_command(program, args)))?;
+pub fn calibrate_monitor_channels(
+    image: &mut RgbaImage,
+    monitors: &[Monitor],
+    marker_left: i32,
+    marker_size: i32,
+) -> Result<()> {
+    let origin = canvas_origin(monitors);
+    let scale = canvas_scale(monitors);
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("failed to capture child stdout")?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .context("failed to capture child stderr")?;
-
-    let stdout_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
-
-    let started_at = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            let status = child.wait()?;
-            let stdout = stdout_reader.join().unwrap_or_default();
-            let stderr = stderr_reader.join().unwrap_or_default();
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-
-        if started_at.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait()?;
-            let _ = stdout_reader.join().unwrap_or_default();
-            let stderr = stderr_reader.join().unwrap_or_default();
-            let stderr_text = String::from_utf8_lossy(&stderr);
+    for monitor in monitors {
+        let (x, y, width, height) = monitor_pixel_rect(monitor, origin, scale);
+        let sample_x = x + ((marker_left + marker_size / 2) as f64 * scale).round() as i64;
+        let sample_y = y + ((marker_size / 2) as f64 * scale).round() as i64;
+        if sample_x < 0
+            || sample_y < 0
+            || sample_x >= image.width() as i64
+            || sample_y >= image.height() as i64
+        {
             bail!(
-                "`{}` timed out after {:.1}s{}",
-                format_command(program, args),
-                timeout.as_secs_f64(),
-                if stderr_text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", stderr_text.trim())
-                }
+                "calibration marker for {} is outside the capture",
+                monitor.name
             );
         }
 
-        thread::sleep(Duration::from_millis(20));
+        let marker = image.get_pixel(sample_x as u32, sample_y as u32).0;
+        let red_dominant = marker[0] > marker[2].saturating_add(80);
+        let blue_dominant = marker[2] > marker[0].saturating_add(80);
+        if !red_dominant && !blue_dominant {
+            bail!(
+                "could not determine channel order for {} from marker {:?}",
+                monitor.name,
+                marker
+            );
+        }
+
+        if blue_dominant {
+            let left = x.max(0) as u32;
+            let top = y.max(0) as u32;
+            let right = (x + width).min(image.width() as i64).max(0) as u32;
+            let bottom = (y + height).min(image.height() as i64).max(0) as u32;
+            for py in top..bottom {
+                for px in left..right {
+                    image.get_pixel_mut(px, py).0.swap(0, 2);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn repair_calibration_markers(
+    target: &mut RgbaImage,
+    monitors: &[Monitor],
+    marker_left: i32,
+    marker_size: i32,
+) {
+    let origin = canvas_origin(monitors);
+    let scale = canvas_scale(monitors);
+    let repair_size = ((marker_size + 4) as f64 * scale).ceil() as i64;
+
+    for monitor in monitors {
+        let (x, y, width, height) = monitor_pixel_rect(monitor, origin, scale);
+        let left = x + (marker_left as f64 * scale).floor() as i64;
+        let top = y;
+        let source_left = left + repair_size;
+        let source_fits = source_left + repair_size <= x + width;
+        let repair_fits = top + repair_size <= y + height;
+        if !source_fits || !repair_fits {
+            continue;
+        }
+
+        // The marker occupies only a tiny square in the top-left corner.
+        // Copy the immediately adjacent square over it so calibration needs
+        // one full-screen capture instead of a second expensive capture.
+        let mut replacement = Vec::with_capacity((repair_size * repair_size) as usize);
+        for dy in 0..repair_size {
+            for dx in 0..repair_size {
+                let px = source_left + dx;
+                let py = top + dy;
+                replacement.push(
+                    (px >= 0
+                        && py >= 0
+                        && px < target.width() as i64
+                        && py < target.height() as i64)
+                        .then(|| *target.get_pixel(px as u32, py as u32)),
+                );
+            }
+        }
+
+        for dy in 0..repair_size {
+            for dx in 0..repair_size {
+                let px = left + dx;
+                let py = top + dy;
+                let replacement_pixel = replacement[(dy * repair_size + dx) as usize];
+                if px >= 0 && py >= 0 && px < target.width() as i64 && py < target.height() as i64 {
+                    if let Some(clean) = replacement_pixel {
+                        target.put_pixel(px as u32, py as u32, clean);
+                    }
+                }
+            }
+        }
     }
 }
 
-fn format_command(program: &str, args: &[&str]) -> String {
-    if args.is_empty() {
-        program.to_string()
-    } else {
-        format!("{program} {}", args.join(" "))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(name: &str, x: i32, y: i32, width: i32, height: i32, scale: f64) -> Monitor {
+        Monitor {
+            name: name.to_owned(),
+            x,
+            y,
+            width,
+            height,
+            scale,
+            transform: 0,
+        }
+    }
+
+    #[test]
+    fn wayshot_canvas_uses_largest_output_scale() {
+        let monitors = [
+            monitor("left", 0, 0, 1920, 1080, 1.0),
+            monitor("right", 1920, 0, 3840, 2160, 2.0),
+        ];
+        let scale = canvas_scale(&monitors);
+        let origin = canvas_origin(&monitors);
+
+        assert_eq!(scale, 2.0);
+        assert_eq!(origin, (0.0, 0.0));
+        assert_eq!(
+            monitor_pixel_rect(&monitors[0], origin, scale),
+            (0, 0, 3840, 2160)
+        );
+        assert_eq!(
+            monitor_pixel_rect(&monitors[1], origin, scale),
+            (3840, 0, 3840, 2160)
+        );
+    }
+
+    #[test]
+    fn wayshot_canvas_offsets_negative_layout_coordinates() {
+        let monitors = [
+            monitor("top", -1280, -720, 2560, 1440, 2.0),
+            monitor("main", 0, 0, 1920, 1080, 1.0),
+        ];
+        let scale = canvas_scale(&monitors);
+        let origin = canvas_origin(&monitors);
+
+        assert_eq!(origin, (-2560.0, -1440.0));
+        assert_eq!(
+            monitor_pixel_rect(&monitors[0], origin, scale),
+            (0, 0, 2560, 1440)
+        );
+        assert_eq!(
+            monitor_pixel_rect(&monitors[1], origin, scale),
+            (2560, 1440, 3840, 2160)
+        );
+    }
+
+    #[test]
+    fn calibration_corrects_each_monitor_independently() {
+        let monitors = [
+            monitor("left", 0, 0, 10, 10, 1.0),
+            monitor("right", 10, 0, 10, 10, 1.0),
+        ];
+        let mut image = RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]));
+        image.put_pixel(0, 0, image::Rgba([0, 0, 255, 255]));
+        image.put_pixel(10, 0, image::Rgba([255, 0, 0, 255]));
+
+        calibrate_monitor_channels(&mut image, &monitors, 0, 1).unwrap();
+
+        assert_eq!(image.get_pixel(5, 5).0, [30, 20, 10, 255]);
+        assert_eq!(image.get_pixel(15, 5).0, [10, 20, 30, 255]);
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(10, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn marker_repair_copies_the_adjacent_pixels_without_a_second_capture() {
+        let monitors = [monitor("main", 0, 0, 20, 10, 1.0)];
+        let mut image = RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]));
+
+        // marker_size + padding is six pixels, so x=6..12 is the source.
+        for y in 0..6 {
+            for x in 6..12 {
+                image.put_pixel(x, y, image::Rgba([x as u8, y as u8, 42, 255]));
+            }
+        }
+
+        repair_calibration_markers(&mut image, &monitors, 0, 2);
+
+        for y in 0..6 {
+            for x in 0..6 {
+                assert_eq!(image.get_pixel(x, y).0, [(x + 6) as u8, y as u8, 42, 255]);
+            }
+        }
+        assert_eq!(image.get_pixel(12, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn parallel_captures_are_assembled_at_the_uniform_canvas_scale() {
+        let monitors = [
+            monitor("left", -10, 0, 10, 10, 1.0),
+            monitor("right", 0, 0, 20, 20, 2.0),
+        ];
+        let captures = vec![
+            Some(RgbaImage::from_pixel(10, 10, image::Rgba([255, 0, 0, 255]))),
+            Some(RgbaImage::from_pixel(20, 20, image::Rgba([0, 255, 0, 255]))),
+        ];
+
+        let canvas = assemble_output_canvas(&monitors, captures).unwrap();
+
+        assert_eq!(canvas.dimensions(), (40, 20));
+        assert_eq!(canvas.get_pixel(5, 5).0, [255, 0, 0, 255]);
+        assert_eq!(canvas.get_pixel(25, 5).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a live Wayland compositor"]
+    fn live_wayshot_capture_returns_pixels() {
+        let monitors = get_monitors().expect("live monitor query failed");
+        let image = capture_all_outputs(&monitors).expect("live libwayshot capture failed");
+        assert!(image.width() > 0);
+        assert!(image.height() > 0);
     }
 }
