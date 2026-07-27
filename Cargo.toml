@@ -15,7 +15,11 @@ chrono = "0.4"
 image = "0.25"
 imageproc = "0.25"
 ab_glyph = "0.2"
-libwayshot = { version = "0.8", default-features = false }
+libwayshot = { path = "vendor/libwayshot", default-features = false }
+memmap2 = "0.9"
+tempfile = "3"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [[bin]]
 name = "jushot"

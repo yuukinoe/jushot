@@ -10,6 +10,7 @@ mod export;
 mod overlay;
 mod state;
 mod toolbar;
+mod wlr_capture;
 
 mod profiling {
     use std::sync::{Mutex, OnceLock};
@@ -78,6 +79,7 @@ static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
+    configure_gsk_renderer();
     profiling::init();
     let args: Vec<_> = std::env::args_os().collect();
     let mode = if args.iter().any(|arg| arg == COLOR_PICKER_ARG) {
@@ -93,6 +95,17 @@ fn main() -> Result<()> {
     }
 
     activate_or_start_resident(mode)
+}
+
+fn configure_gsk_renderer() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // GTK otherwise selects Vulkan on current NVIDIA systems. Large
+        // fullscreen MemoryTextures can then develop randomly tinted tiles
+        // and make pointer-driven redraws stall. OpenGL keeps the rendering
+        // GPU-accelerated without changing the capture backend or requiring
+        // any system-wide configuration.
+        std::env::set_var("GSK_RENDERER", "opengl");
+    }
 }
 
 fn quit_resident() -> Result<()> {
@@ -234,16 +247,31 @@ fn start_capture_session(app: &gtk::Application, mode: SessionMode) -> Result<()
 
     let markers = overlay::show_calibration_markers(app, &monitors, MARKER_LEFT);
     profiling::mark("calibration markers visible");
-    let capture = capture::capture_all_outputs(&monitors);
-    profiling::mark("all outputs captured");
-    let mut full_image = capture?;
-    capture::calibrate_monitor_channels(
-        &mut full_image,
-        &monitors,
-        MARKER_LEFT,
-        overlay::CALIBRATION_MARKER_SIZE,
-    )?;
-    profiling::mark("monitor channels calibrated");
+    const CALIBRATION_ATTEMPTS: usize = 3;
+    let mut calibrated_capture = None;
+    for attempt in 1..=CALIBRATION_ATTEMPTS {
+        let mut image = capture::capture_all_outputs(&monitors)?;
+        match capture::calibrate_monitor_channels(
+            &mut image,
+            &monitors,
+            MARKER_LEFT,
+            overlay::CALIBRATION_MARKER_SIZE,
+        ) {
+            Ok(()) => {
+                calibrated_capture = Some(image);
+                break;
+            }
+            Err(error) if attempt < CALIBRATION_ATTEMPTS => {
+                eprintln!(
+                    "warning: capture calibration attempt {attempt}/{CALIBRATION_ATTEMPTS} failed: {error}; retrying"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            Err(error) => return Err(error).context("capture calibration failed"),
+        }
+    }
+    let mut full_image = calibrated_capture.context("capture calibration produced no image")?;
+    profiling::mark("all outputs captured and calibrated");
     capture::repair_calibration_markers(
         &mut full_image,
         &monitors,

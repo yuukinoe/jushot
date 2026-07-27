@@ -290,11 +290,13 @@ fn setup_pointer(
     let motion = gtk::EventControllerMotion::new();
     {
         let state = state.clone();
+        let area = area.clone();
         motion.connect_motion(move |_c, x, y| {
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
             st.last_global_pos = g;
 
+            let redraw_all = st.annotation_drag.is_some() || st.dragging_palette || st.pointer_down;
             if st.annotation_drag.is_some() {
                 st.update_annotation_drag(g);
             } else if st.dragging_palette {
@@ -314,7 +316,14 @@ fn setup_pointer(
                     st.drag_current = Some(g);
                 }
             }
-            st.redraw_all();
+            if redraw_all {
+                st.redraw_all();
+            } else if st.mode == SessionMode::ColorPicker || st.tool == Tool::Selection {
+                // Only the loupe on the monitor under the pointer changes.
+                // Redrawing every fullscreen surface here makes pointer motion
+                // visibly lag on multi-monitor setups.
+                area.queue_draw();
+            }
         });
     }
     {
@@ -339,13 +348,14 @@ fn setup_pointer(
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     {
         let state = state.clone();
+        let area = area.clone();
         scroll.connect_scroll(move |_controller, _dx, dy| {
             let mut st = state.borrow_mut();
             if st.mode != SessionMode::ColorPicker && st.tool != Tool::Selection {
                 return glib::Propagation::Proceed;
             }
             if st.adjust_selection_zoom(dy) {
-                st.redraw_all();
+                area.queue_draw();
             }
             glib::Propagation::Stop
         });

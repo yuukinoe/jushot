@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 const WAYSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+const MARKER_MATCH_RATIO: f64 = 0.70;
 
 /// Reads the monitor layout directly from Wayland.
 pub fn get_monitors() -> Result<Vec<Monitor>> {
@@ -56,20 +57,26 @@ fn transform_number(transform: Transform) -> i32 {
     }
 }
 
-/// Captures the complete output layout through one libwayshot session.
-/// Hyprland 0.54 can lose completion events when several ext-image-copy
-/// sessions run concurrently, so the reliable path deliberately keeps the
-/// compositor-facing capture sequential.
-pub fn capture_all_outputs(_monitors: &[Monitor]) -> Result<RgbaImage> {
+/// Captures every output through jushot's direct wlr-screencopy backend and
+/// assembles the compositor buffers into one logical desktop canvas.
+pub fn capture_all_outputs(monitors: &[Monitor]) -> Result<RgbaImage> {
+    let monitors = monitors.to_vec();
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let result = (|| {
             let connection =
-                WayshotConnection::new().context("failed to connect libwayshot to Wayland")?;
-            connection
-                .screenshot_all(false)
-                .context("libwayshot failed to capture all outputs")
-                .map(|image| image.into_rgba8())
+                WayshotConnection::new().context("failed to connect to Wayland for capture")?;
+            let mut output_images = crate::wlr_capture::capture_outputs(&connection)?;
+            let captures = monitors
+                .iter()
+                .map(|monitor| {
+                    output_images
+                        .iter()
+                        .position(|(name, _)| name == &monitor.name)
+                        .map(|index| output_images.swap_remove(index).1)
+                })
+                .collect();
+            assemble_output_canvas(&monitors, captures)
         })();
         let _ = sender.send(result);
     });
@@ -88,7 +95,6 @@ pub fn capture_all_outputs(_monitors: &[Monitor]) -> Result<RgbaImage> {
     }
 }
 
-#[cfg(test)]
 fn assemble_output_canvas(
     monitors: &[Monitor],
     captures: Vec<Option<RgbaImage>>,
@@ -130,7 +136,7 @@ fn assemble_output_canvas(
             image::imageops::replace(&mut canvas, &resized, x, y);
         }
     }
-    crate::profiling::mark("test screenshots assembled");
+    crate::profiling::mark("output screenshots assembled");
     Ok(canvas)
 }
 
@@ -186,15 +192,18 @@ pub fn calibrate_monitor_channels(
 ) -> Result<()> {
     let origin = canvas_origin(monitors);
     let scale = canvas_scale(monitors);
+    let mut swaps = Vec::with_capacity(monitors.len());
 
     for monitor in monitors {
         let (x, y, width, height) = monitor_pixel_rect(monitor, origin, scale);
-        let sample_x = x + ((marker_left + marker_size / 2) as f64 * scale).round() as i64;
-        let sample_y = y + ((marker_size / 2) as f64 * scale).round() as i64;
-        if sample_x < 0
-            || sample_y < 0
-            || sample_x >= image.width() as i64
-            || sample_y >= image.height() as i64
+        let marker_x = x + (marker_left as f64 * scale).round() as i64;
+        let marker_y = y;
+        let marker_width = (marker_size as f64 * scale).round().max(1.0) as i64;
+        let marker_height = marker_width;
+        if marker_x < 0
+            || marker_y < 0
+            || marker_x + marker_width > image.width() as i64
+            || marker_y + marker_height > image.height() as i64
         {
             bail!(
                 "calibration marker for {} is outside the capture",
@@ -202,18 +211,39 @@ pub fn calibrate_monitor_channels(
             );
         }
 
-        let marker = image.get_pixel(sample_x as u32, sample_y as u32).0;
-        let red_dominant = marker[0] > marker[2].saturating_add(80);
-        let blue_dominant = marker[2] > marker[0].saturating_add(80);
-        if !red_dominant && !blue_dominant {
-            bail!(
-                "could not determine channel order for {} from marker {:?}",
-                monitor.name,
-                marker
-            );
+        let mut red_pixels = 0usize;
+        let mut blue_pixels = 0usize;
+        let total = (marker_width * marker_height) as usize;
+        for py in marker_y..marker_y + marker_height {
+            for px in marker_x..marker_x + marker_width {
+                let pixel = image.get_pixel(px as u32, py as u32).0;
+                if marker_pixel_is_red(pixel) {
+                    red_pixels += 1;
+                } else if marker_pixel_is_blue(pixel) {
+                    blue_pixels += 1;
+                }
+            }
         }
 
-        if blue_dominant {
+        let required = (total as f64 * MARKER_MATCH_RATIO).ceil() as usize;
+        let swap = if red_pixels >= required {
+            false
+        } else if blue_pixels >= required {
+            true
+        } else {
+            bail!(
+                "calibration marker for {} was not ready (red {red_pixels}/{total}, blue {blue_pixels}/{total})",
+                monitor.name,
+            );
+        };
+        swaps.push((x, y, width, height, swap));
+    }
+
+    // Do not modify the image until every marker has passed validation. If
+    // one output was captured before its marker reached the compositor, the
+    // caller can safely discard this frame and retry.
+    for (x, y, width, height, swap) in swaps {
+        if swap {
             let left = x.max(0) as u32;
             let top = y.max(0) as u32;
             let right = (x + width).min(image.width() as i64).max(0) as u32;
@@ -227,6 +257,18 @@ pub fn calibrate_monitor_channels(
     }
 
     Ok(())
+}
+
+fn marker_pixel_is_red(pixel: [u8; 4]) -> bool {
+    pixel[0] >= 180
+        && pixel[0] >= pixel[1].saturating_add(90)
+        && pixel[0] >= pixel[2].saturating_add(90)
+}
+
+fn marker_pixel_is_blue(pixel: [u8; 4]) -> bool {
+    pixel[2] >= 180
+        && pixel[2] >= pixel[0].saturating_add(90)
+        && pixel[2] >= pixel[1].saturating_add(90)
 }
 
 pub fn repair_calibration_markers(
@@ -343,19 +385,35 @@ mod tests {
     #[test]
     fn calibration_corrects_each_monitor_independently() {
         let monitors = [
-            monitor("left", 0, 0, 10, 10, 1.0),
-            monitor("right", 10, 0, 10, 10, 1.0),
+            monitor("left", 0, 0, 20, 20, 1.0),
+            monitor("right", 20, 0, 20, 20, 1.0),
         ];
-        let mut image = RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]));
-        image.put_pixel(0, 0, image::Rgba([0, 0, 255, 255]));
-        image.put_pixel(10, 0, image::Rgba([255, 0, 0, 255]));
+        let mut image = RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]));
+        for y in 0..4 {
+            for x in 0..4 {
+                image.put_pixel(x, y, image::Rgba([0, 0, 255, 255]));
+                image.put_pixel(x + 20, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
 
-        calibrate_monitor_channels(&mut image, &monitors, 0, 1).unwrap();
+        calibrate_monitor_channels(&mut image, &monitors, 0, 4).unwrap();
 
-        assert_eq!(image.get_pixel(5, 5).0, [30, 20, 10, 255]);
-        assert_eq!(image.get_pixel(15, 5).0, [10, 20, 30, 255]);
+        assert_eq!(image.get_pixel(10, 10).0, [30, 20, 10, 255]);
+        assert_eq!(image.get_pixel(30, 10).0, [10, 20, 30, 255]);
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(image.get_pixel(10, 0).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(20, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn calibration_rejects_a_marker_that_was_not_presented() {
+        let monitors = [monitor("main", 0, 0, 20, 20, 1.0)];
+        let mut image = RgbaImage::from_pixel(20, 20, image::Rgba([15, 20, 25, 255]));
+        image.put_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+
+        let error = calibrate_monitor_channels(&mut image, &monitors, 0, 4).unwrap_err();
+
+        assert!(error.to_string().contains("was not ready"));
+        assert_eq!(image.get_pixel(10, 10).0, [15, 20, 25, 255]);
     }
 
     #[test]
@@ -400,10 +458,30 @@ mod tests {
 
     #[test]
     #[ignore = "requires a live Wayland compositor"]
-    fn live_wayshot_capture_returns_pixels() {
+    fn live_direct_wlr_capture_returns_opaque_pixels() {
         let monitors = get_monitors().expect("live monitor query failed");
-        let image = capture_all_outputs(&monitors).expect("live libwayshot capture failed");
+        let image = capture_all_outputs(&monitors).expect("live wlr-screencopy capture failed");
         assert!(image.width() > 0);
         assert!(image.height() > 0);
+        let origin = canvas_origin(&monitors);
+        let scale = canvas_scale(&monitors);
+        for monitor in &monitors {
+            let (x, y, width, height) = monitor_pixel_rect(monitor, origin, scale);
+            let non_opaque = (y..y + height)
+                .flat_map(|py| (x..x + width).map(move |px| (px, py)))
+                .filter(|(px, py)| {
+                    *px >= 0
+                        && *py >= 0
+                        && *px < image.width() as i64
+                        && *py < image.height() as i64
+                        && image.get_pixel(*px as u32, *py as u32).0[3] != 255
+                })
+                .count();
+            assert_eq!(
+                non_opaque, 0,
+                "{} contains non-opaque captured pixels",
+                monitor.name
+            );
+        }
     }
 }
