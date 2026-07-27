@@ -7,6 +7,7 @@ const GAP: f64 = 6.0;
 const PAD: f64 = 8.0;
 const LABEL_HORIZONTAL_PAD: f64 = 22.0;
 const APPROX_GLYPH_W: f64 = 7.5;
+const FONT_FAMILY: &str = "DejaVu Sans";
 
 const BUTTONS: &[(&str, &str)] = &[
     ("save", "Save"),
@@ -96,7 +97,7 @@ pub fn draw_toolbar(
 
         cr.set_source_rgba(0.95, 0.95, 0.95, 1.0);
         cr.select_font_face(
-            "sans-serif",
+            FONT_FAMILY,
             gtk::cairo::FontSlant::Normal,
             if active {
                 gtk::cairo::FontWeight::Bold

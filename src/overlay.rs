@@ -20,6 +20,7 @@ const PALETTE: [(f64, f64, f64); 6] = [
 ];
 
 const CLICK_THRESHOLD: f64 = 6.0;
+const FONT_FAMILY: &str = "DejaVu Sans";
 
 thread_local! {
     static SESSION_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
@@ -682,7 +683,7 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
             1.0,
         );
         cr.select_font_face(
-            "sans-serif",
+            FONT_FAMILY,
             gtk::cairo::FontSlant::Normal,
             gtk::cairo::FontWeight::Bold,
         );
@@ -868,7 +869,7 @@ fn draw_loupe_label(
     const BOX_HEIGHT: f64 = 30.0;
 
     cr.select_font_face(
-        "sans-serif",
+        FONT_FAMILY,
         gtk::cairo::FontSlant::Normal,
         gtk::cairo::FontWeight::Bold,
     );
@@ -1054,7 +1055,7 @@ pub(crate) fn draw_annotation(
             let (lx, ly) = to_local(pos.0, pos.1);
             cr.set_source_rgba(color.0, color.1, color.2, 1.0);
             cr.select_font_face(
-                "sans-serif",
+                FONT_FAMILY,
                 gtk::cairo::FontSlant::Normal,
                 gtk::cairo::FontWeight::Bold,
             );
@@ -1073,7 +1074,7 @@ pub(crate) fn draw_annotation(
 
             let label = number.to_string();
             cr.select_font_face(
-                "sans-serif",
+                FONT_FAMILY,
                 gtk::cairo::FontSlant::Normal,
                 gtk::cairo::FontWeight::Bold,
             );
