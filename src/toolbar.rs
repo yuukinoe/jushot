@@ -155,9 +155,16 @@ const PALETTE_BUTTONS: &[(&str, &str)] = &[
     ("arrow", "↗ Arrow"),
     ("blur", "▦ Blur"),
     ("text", "T Text"),
+    ("step", "① Step"),
 ];
 
 const HANDLE_W: f64 = 22.0;
+const COLOR_FORMAT_BUTTONS: &[(&str, &str)] = &[
+    ("hex", "HEX"),
+    ("rgb", "RGB"),
+    ("hsl", "HSL"),
+    ("cmyk", "CMYK"),
+];
 
 fn button_width(id: &str, label: &str) -> f64 {
     if id == PALETTE_HANDLE_ID {
@@ -168,11 +175,11 @@ fn button_width(id: &str, label: &str) -> f64 {
 }
 
 pub fn palette_width() -> f64 {
-    PALETTE_BUTTONS
-        .iter()
-        .map(|(id, label)| button_width(id, label))
-        .sum::<f64>()
-        + GAP * PALETTE_BUTTONS.len().saturating_sub(1) as f64
+    buttons_width(&layout_palette_buttons())
+}
+
+pub fn buttons_width(buttons: &[ToolbarButton]) -> f64 {
+    buttons.last().map_or(0.0, |last| last.rect.0 + last.rect.2)
 }
 
 /// Layout of the palette *relative to its own anchor point* (i.e. as if the
@@ -181,9 +188,17 @@ pub fn palette_width() -> f64 {
 /// split is what lets the palette follow the active monitor and still be
 /// draggable independently.
 pub fn layout_palette_buttons() -> Vec<ToolbarButton> {
+    layout_buttons(PALETTE_BUTTONS)
+}
+
+pub fn layout_color_format_buttons() -> Vec<ToolbarButton> {
+    layout_buttons(COLOR_FORMAT_BUTTONS)
+}
+
+fn layout_buttons(definitions: &[(&'static str, &'static str)]) -> Vec<ToolbarButton> {
     let mut out = Vec::new();
     let mut x = 0.0;
-    for &(id, label) in PALETTE_BUTTONS {
+    for &(id, label) in definitions {
         let w = button_width(id, label);
         out.push(ToolbarButton {
             id,
@@ -222,5 +237,14 @@ mod tests {
         let buttons = layout_palette_buttons();
         let last = buttons.last().unwrap();
         assert_eq!(palette_width(), last.rect.0 + last.rect.2);
+    }
+
+    #[test]
+    fn color_format_buttons_include_all_supported_formats() {
+        let buttons = layout_color_format_buttons();
+        assert_eq!(
+            buttons.iter().map(|button| button.id).collect::<Vec<_>>(),
+            ["hex", "rgb", "hsl", "cmyk"]
+        );
     }
 }

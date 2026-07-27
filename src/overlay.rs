@@ -1,5 +1,5 @@
 use crate::export;
-use crate::state::{Annotation, AppState, Tool};
+use crate::state::{Annotation, AppState, SessionMode, Tool};
 use crate::toolbar;
 use gtk::cairo::Context;
 use gtk::gdk;
@@ -320,8 +320,9 @@ fn setup_pointer(
     {
         let state = state.clone();
         let window = window.clone();
-        motion.connect_enter(move |_c, _x, _y| {
+        motion.connect_enter(move |_c, x, y| {
             let mut st = state.borrow_mut();
+            st.last_global_pos = to_global(&st, mon_idx, x, y);
             st.active_monitor = Some(mon_idx);
             window.set_keyboard_mode(KeyboardMode::Exclusive);
             st.redraw_all();
@@ -340,7 +341,7 @@ fn setup_pointer(
         let state = state.clone();
         scroll.connect_scroll(move |_controller, _dx, dy| {
             let mut st = state.borrow_mut();
-            if st.tool != Tool::Selection {
+            if st.mode != SessionMode::ColorPicker && st.tool != Tool::Selection {
                 return glib::Propagation::Proceed;
             }
             if st.adjust_selection_zoom(dy) {
@@ -364,6 +365,19 @@ fn setup_pointer(
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
             st.last_global_pos = g;
+
+            if st.mode == SessionMode::ColorPicker {
+                let anchor = st.color_format_anchor();
+                let buttons = toolbar::resolve_palette(&st.color_format_buttons, anchor);
+                if let Some(id) = toolbar::hit_test(&buttons, g.0, g.1) {
+                    st.set_color_format(id);
+                    st.redraw_all();
+                    return;
+                }
+                drop(st);
+                export::finalize_color_pick(&state, g);
+                return;
+            }
 
             let anchor = st.palette_anchor();
             let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
@@ -469,6 +483,7 @@ fn setup_pointer(
                     st.select_last_annotation();
                 }
                 Tool::Text => {}
+                Tool::Stepper => st.add_step(end),
             }
             st.redraw_all();
         });
@@ -503,6 +518,7 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
         "arrow" => state.borrow_mut().set_tool(Tool::Arrow),
         "blur" => state.borrow_mut().set_tool(Tool::Blur),
         "text" => state.borrow_mut().set_tool(Tool::Text),
+        "step" => state.borrow_mut().set_tool(Tool::Stepper),
         "sel" => state.borrow_mut().set_tool(Tool::Selection),
         _ => {}
     }
@@ -545,6 +561,29 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             return glib::Propagation::Stop;
         }
 
+        if st.mode == SessionMode::ColorPicker {
+            match key {
+                gdk::Key::Escape => {
+                    drop(st);
+                    export::finalize(&state, export::Action::Cancel);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    let point = st.last_global_pos;
+                    drop(st);
+                    export::finalize_color_pick(&state, point);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::_1 => st.set_color_format("hex"),
+                gdk::Key::_2 => st.set_color_format("rgb"),
+                gdk::Key::_3 => st.set_color_format("hsl"),
+                gdk::Key::_4 => st.set_color_format("cmyk"),
+                _ => false,
+            };
+            st.redraw_all();
+            return glib::Propagation::Stop;
+        }
+
         match key {
             gdk::Key::Escape => {
                 drop(st);
@@ -567,6 +606,7 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             gdk::Key::z => st.set_tool(Tool::Arrow),
             gdk::Key::u => st.set_tool(Tool::Blur),
             gdk::Key::t => st.set_tool(Tool::Text),
+            gdk::Key::s => st.set_tool(Tool::Stepper),
             gdk::Key::_1 => st.current_color = PALETTE[0],
             gdk::Key::_2 => st.current_color = PALETTE[1],
             gdk::Key::_3 => st.current_color = PALETTE[2],
@@ -596,7 +636,9 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     };
     let sel = live_selection.or(st.selection);
 
-    if let Some(rect) = sel {
+    if st.mode == SessionMode::ColorPicker {
+        // The picker must show the captured colors without a dark overlay.
+    } else if let Some(rect) = sel {
         cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
         cr.rectangle(0.0, 0.0, w, h);
@@ -641,6 +683,16 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 Tool::Blur => Some(Annotation::Blur {
                     rect: AppState::normalize(start, cur),
                 }),
+                Tool::Stepper => Some(Annotation::Step {
+                    pos: cur,
+                    number: st
+                        .annotations
+                        .iter()
+                        .filter(|annotation| matches!(annotation, Annotation::Step { .. }))
+                        .count()
+                        + 1,
+                    color: st.current_color,
+                }),
                 _ => None,
             };
             if let Some(a) = preview {
@@ -668,7 +720,9 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         let _ = cr.show_text(&format!("{}_", st.pending_text_buffer));
     }
 
-    if st.tool == Tool::Selection && st.active_monitor == Some(mon_idx) {
+    if (st.mode == SessionMode::ColorPicker || st.tool == Tool::Selection)
+        && st.active_monitor == Some(mon_idx)
+    {
         draw_selection_loupe(cr, w, h, &st, mon);
     }
 
@@ -689,16 +743,23 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     // anchored to (the active one, or the first monitor as a default).
     let anchor_mon = st.active_monitor.unwrap_or(0);
     if anchor_mon == mon_idx {
-        let anchor = st.palette_anchor();
-        let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
-        let active_tool = match st.tool {
-            Tool::Selection => "sel",
-            Tool::Rectangle => "rect",
-            Tool::Arrow => "arrow",
-            Tool::Blur => "blur",
-            Tool::Text => "text",
-        };
-        toolbar::draw_toolbar(cr, &palette, Some(active_tool), to_local);
+        if st.mode == SessionMode::ColorPicker {
+            let anchor = st.color_format_anchor();
+            let formats = toolbar::resolve_palette(&st.color_format_buttons, anchor);
+            toolbar::draw_toolbar(cr, &formats, Some(st.color_format.id()), to_local);
+        } else {
+            let anchor = st.palette_anchor();
+            let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
+            let active_tool = match st.tool {
+                Tool::Selection => "sel",
+                Tool::Rectangle => "rect",
+                Tool::Arrow => "arrow",
+                Tool::Blur => "blur",
+                Tool::Text => "text",
+                Tool::Stepper => "step",
+            };
+            toolbar::draw_toolbar(cr, &palette, Some(active_tool), to_local);
+        }
     }
 }
 
@@ -795,12 +856,20 @@ fn draw_selection_loupe(cr: &Context, w: f64, h: f64, st: &AppState, mon: &crate
     let _ = cr.stroke();
 
     let monitor_rect = crate::capture::monitor_pixel_rect(mon, st.pixel_origin, st.pixel_scale);
-    let label = format!(
+    let coordinates = format!(
         "{:.0}×   px {}, {}",
         st.selection_zoom,
         source_x - monitor_rect.0,
         source_y - monitor_rect.1
     );
+    let label = if st.mode == SessionMode::ColorPicker {
+        st.formatted_color_at(st.last_global_pos)
+            .map_or(coordinates.clone(), |color| {
+                format!("{color}   {coordinates}")
+            })
+    } else {
+        coordinates
+    };
     let _ = cr.restore();
 
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.95);
@@ -1017,6 +1086,31 @@ fn draw_annotation(cr: &Context, ann: &Annotation, to_local: &impl Fn(f64, f64) 
             cr.set_font_size(24.0);
             cr.move_to(lx, ly + 20.0);
             let _ = cr.show_text(text);
+        }
+        Annotation::Step { pos, number, color } => {
+            let (lx, ly) = to_local(pos.0, pos.1);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+            cr.arc(lx, ly, 20.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgba(color.0, color.1, color.2, 1.0);
+            cr.arc(lx, ly, 18.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+
+            let label = number.to_string();
+            cr.select_font_face(
+                "sans-serif",
+                gtk::cairo::FontSlant::Normal,
+                gtk::cairo::FontWeight::Bold,
+            );
+            cr.set_font_size(20.0);
+            if let Ok(extents) = cr.text_extents(&label) {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                cr.move_to(
+                    lx - extents.width() / 2.0 - extents.x_bearing(),
+                    ly - extents.height() / 2.0 - extents.y_bearing(),
+                );
+                let _ = cr.show_text(&label);
+            }
         }
     }
 }

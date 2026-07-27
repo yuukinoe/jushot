@@ -38,6 +38,8 @@ Własny, wielomonitorowy odpowiednik ShareX dla Hyprlanda, napisany w Ruście.
 - `z` — strzałka
 - `u` — blur/pikselacja
 - `t` — tekst (pisz, `Enter` zatwierdza, `Escape` czyści bieżący tekst)
+- `s` — stepper: klikaj, aby dodawać numerowane znaczniki `1`, `2`, `3`…
+  Usunięcie znacznika klawiszem `Delete` automatycznie przenumerowuje kolejne.
 - `1`–`6` — kolor z palety (jak w Twoim `color-palette.palette`)
 - `Enter` — kopiuj zaznaczenie do schowka i zakończ (jak Twój
   `actions-on-enter = ["save-to-clipboard"]`)
@@ -47,6 +49,19 @@ Własny, wielomonitorowy odpowiednik ShareX dla Hyprlanda, napisany w Ruście.
 - `LPM` na istniejącej adnotacji przy aktywnym tym samym narzędziu —
   zaznacz i przeciągnij element; przerywana ramka pokazuje zaznaczenie
 - `Delete` — usuń zaznaczoną adnotację
+
+## Color picker
+
+```bash
+jushot --color-picker
+```
+
+Uruchamia ten sam wielomonitorowy capture i okrągłą lupę pikselową, ale bez
+narzędzi do adnotacji. Kliknięcie piksela kopiuje jego kolor do schowka.
+Domyślny format to **HEX**; na górnym pasku można wybrać **HEX**, **RGB**,
+**HSL** albo **CMYK**. Skróty `1`–`4` wybierają format, rolka zmienia
+powiększenie lupy, `Enter` kopiuje aktualnie wskazany piksel, a `Escape` lub
+PPM anuluje.
 
 Po zaznaczeniu myszką pojawia się mini-toolbar pod (albo nad, jeśli brak
 miejsca) zaznaczeniem: **Zapisz / Kopiuj / Rect / Strzałka / Blur / Tekst /
@@ -115,6 +130,7 @@ JUSHOT_PROFILE=1 ./jushot-x86_64.AppImage
 
 ```conf
 bind = SUPER SHIFT, S, exec, /path/to/jushot
+bind = SUPER SHIFT, C, exec, /path/to/jushot --color-picker
 ```
 
 ## Czego brakuje / uproszczenia, o których warto wiedzieć

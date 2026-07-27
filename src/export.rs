@@ -4,7 +4,9 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use image::{Rgba, RgbaImage};
-use imageproc::drawing::{draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut};
+use imageproc::drawing::{
+    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut,
+};
 use imageproc::rect::Rect;
 use std::cell::RefCell;
 use std::io::Cursor;
@@ -108,6 +110,17 @@ pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
     crate::finish_session(state);
 }
 
+pub fn finalize_color_pick(state: &Rc<RefCell<AppState>>, point: (f64, f64)) {
+    let color = state.borrow().formatted_color_at(point);
+    if let Some(color) = color {
+        copy_text(&color);
+        notify(&format!("Skopiowano kolor: {color}"));
+    } else {
+        eprintln!("warning: color picker point is outside the captured image");
+    }
+    crate::finish_session(state);
+}
+
 fn global_to_crop(g: (f64, f64), scale: f64, origin: (f64, f64), cx: u32, cy: u32) -> (i32, i32) {
     let x = (g.0 * scale - origin.0).round() as i64 - cx as i64;
     let y = (g.1 * scale - origin.1).round() as i64 - cy as i64;
@@ -165,6 +178,88 @@ fn bake_annotation(
         Annotation::Text { pos, text, color } => {
             draw_text_best_effort(img, *pos, text, *color, scale, origin, cx, cy);
         }
+        Annotation::Step { pos, number, color } => {
+            draw_step(img, *pos, *number, *color, scale, origin, cx, cy)
+        }
+    }
+}
+
+fn draw_step(
+    img: &mut RgbaImage,
+    pos: (f64, f64),
+    number: usize,
+    color: (f64, f64, f64),
+    scale: f64,
+    origin: (f64, f64),
+    cx: u32,
+    cy: u32,
+) {
+    let (x, y) = global_to_crop(pos, scale, origin, cx, cy);
+    let radius = (18.0 * scale).round().max(1.0) as i32;
+    let outline = (2.0 * scale).round().max(1.0) as i32;
+    draw_filled_circle_mut(img, (x, y), radius + outline, Rgba([255; 4]));
+    draw_filled_circle_mut(img, (x, y), radius, to_rgba8(color));
+
+    let label = number.to_string();
+    let columns = label.len() as i32 * 6 - 1;
+    let unit = ((radius * 3 / 2) / columns.max(1)).max(1);
+    let glyph_width = columns * unit;
+    let glyph_height = 7 * unit;
+    let left = x - glyph_width / 2;
+    let top = y - glyph_height / 2;
+    for (digit_index, digit) in label.bytes().enumerate() {
+        let pattern = digit_pattern(digit);
+        for row in 0..7 {
+            for col in 0..5 {
+                if pattern[row] & (1 << (4 - col)) != 0 {
+                    draw_filled_rect_mut(
+                        img,
+                        Rect::at(
+                            left + (digit_index as i32 * 6 + col as i32) * unit,
+                            top + row as i32 * unit,
+                        )
+                        .of_size(unit as u32, unit as u32),
+                        Rgba([255; 4]),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn digit_pattern(digit: u8) -> [u8; 7] {
+    match digit {
+        b'0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        b'1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        b'2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        b'3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        b'4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        b'5' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
+        ],
+        b'6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        b'7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        b'8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        b'9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        _ => [0; 7],
     }
 }
 
@@ -289,8 +384,23 @@ fn copy_clipboard(img: &RgbaImage) {
     notify("Copied to clipboard");
 }
 
+fn copy_text(text: &str) {
+    let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
+        .stdin(Stdio::piped())
+        .spawn()
+    else {
+        eprintln!("failed to spawn wl-copy -- is wl-clipboard installed?");
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        if let Err(error) = stdin.write_all(text.as_bytes()) {
+            eprintln!("failed to copy color to clipboard: {error}");
+        }
+    }
+}
+
 fn notify(msg: &str) {
-    let _ = Command::new("notify-send")
-        .args(["Screenshot", msg])
-        .spawn();
+    let _ = Command::new("notify-send").args(["jushot", msg]).spawn();
 }

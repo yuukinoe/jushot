@@ -63,7 +63,8 @@ mod profiling {
 
 use anyhow::{Context, Result};
 use gtk::prelude::*;
-use state::AppState;
+use state::{AppState, SessionMode};
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -72,19 +73,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const APP_ID: &str = "com.jukis.jushot";
 const RESIDENT_ARG: &str = "--resident";
 const QUIT_ARG: &str = "--quit";
+const COLOR_PICKER_ARG: &str = "--color-picker";
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
     profiling::init();
-    if std::env::args_os().any(|arg| arg == RESIDENT_ARG) {
-        return run_resident();
+    let args: Vec<_> = std::env::args_os().collect();
+    let mode = if args.iter().any(|arg| arg == COLOR_PICKER_ARG) {
+        SessionMode::ColorPicker
+    } else {
+        SessionMode::Screenshot
+    };
+    if args.iter().any(|arg| arg == RESIDENT_ARG) {
+        return run_resident(mode);
     }
-    if std::env::args_os().any(|arg| arg == QUIT_ARG) {
+    if args.iter().any(|arg| arg == QUIT_ARG) {
         return quit_resident();
     }
 
-    activate_or_start_resident()
+    activate_or_start_resident(mode)
 }
 
 fn quit_resident() -> Result<()> {
@@ -100,13 +108,16 @@ fn quit_resident() -> Result<()> {
     Ok(())
 }
 
-fn activate_or_start_resident() -> Result<()> {
+fn activate_or_start_resident(mode: SessionMode) -> Result<()> {
     let app = gtk::Application::builder().application_id(APP_ID).build();
     profiling::mark("GTK application created");
     app.register(None::<&gtk::gio::Cancellable>)?;
     profiling::mark("application registered");
     if app.is_remote() {
-        app.activate();
+        match mode {
+            SessionMode::Screenshot => app.activate(),
+            SessionMode::ColorPicker => app.activate_action("color-picker", None),
+        }
         profiling::mark("resident process activated");
         // See quit_resident(): this client intentionally never enters the GTK
         // main loop and the process is about to exit.
@@ -131,6 +142,9 @@ fn activate_or_start_resident() -> Result<()> {
         .arg(RESIDENT_ARG)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    if mode == SessionMode::ColorPicker {
+        command.arg(COLOR_PICKER_ARG);
+    }
     if profiling::enabled() {
         command.stderr(Stdio::inherit());
     } else {
@@ -143,7 +157,7 @@ fn activate_or_start_resident() -> Result<()> {
     Ok(())
 }
 
-fn run_resident() -> Result<()> {
+fn run_resident(initial_mode: SessionMode) -> Result<()> {
     let app = gtk::Application::builder().application_id(APP_ID).build();
     let quit = gtk::gio::SimpleAction::new("quit", None);
     {
@@ -155,22 +169,30 @@ fn run_resident() -> Result<()> {
     }
     app.add_action(&quit);
 
-    let session_active = &SESSION_ACTIVE;
-    app.connect_activate(move |app| {
-        if session_active.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        profiling::reset("capture activation received");
-        if let Err(error) = start_capture_session(app) {
-            eprintln!("jushot: {error:#}");
-            close_all_windows();
-            session_active.store(false, Ordering::SeqCst);
+    let first_activation = Rc::new(Cell::new(Some(initial_mode)));
+    app.connect_activate({
+        let first_activation = first_activation.clone();
+        move |app| {
+            let mode = first_activation.take().unwrap_or(SessionMode::Screenshot);
+            activate_session(app, mode);
         }
     });
 
+    let color_picker = gtk::gio::SimpleAction::new("color-picker", None);
+    {
+        let app = app.clone();
+        color_picker.connect_activate(move |_, _| {
+            activate_session(&app, SessionMode::ColorPicker);
+        });
+    }
+    app.add_action(&color_picker);
+
     app.register(None::<&gtk::gio::Cancellable>)?;
     if app.is_remote() {
-        app.activate();
+        match initial_mode {
+            SessionMode::Screenshot => app.activate(),
+            SessionMode::ColorPicker => app.activate_action("color-picker", None),
+        }
         return Ok(());
     }
 
@@ -185,7 +207,22 @@ fn run_resident() -> Result<()> {
     Ok(())
 }
 
-fn start_capture_session(app: &gtk::Application) -> Result<()> {
+fn activate_session(app: &gtk::Application, mode: SessionMode) {
+    if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    profiling::reset(match mode {
+        SessionMode::Screenshot => "screenshot activation received",
+        SessionMode::ColorPicker => "color picker activation received",
+    });
+    if let Err(error) = start_capture_session(app, mode) {
+        eprintln!("jushot: {error:#}");
+        close_all_windows();
+        SESSION_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+fn start_capture_session(app: &gtk::Application, mode: SessionMode) -> Result<()> {
     // Capture before presenting the actual overlay so it cannot capture
     // itself. Only the tiny calibration markers are visible at this point.
     let monitors = capture::get_monitors()?;
@@ -215,7 +252,9 @@ fn start_capture_session(app: &gtk::Application) -> Result<()> {
     );
     profiling::mark("calibration marker pixels repaired");
 
-    let state = Rc::new(RefCell::new(AppState::new(monitors, full_image)));
+    let state = Rc::new(RefCell::new(AppState::new_with_mode(
+        monitors, full_image, mode,
+    )));
     profiling::mark("application state created");
 
     overlay::build_windows(app, state.clone(), markers);
