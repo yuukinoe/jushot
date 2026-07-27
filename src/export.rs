@@ -114,7 +114,7 @@ pub fn finalize_color_pick(state: &Rc<RefCell<AppState>>, point: (f64, f64)) {
     let color = state.borrow().formatted_color_at(point);
     if let Some(color) = color {
         copy_text(&color);
-        notify(&format!("Skopiowano kolor: {color}"));
+        notify(&format!("Copied color: {color}"));
     } else {
         eprintln!("warning: color picker point is outside the captured image");
     }
@@ -353,7 +353,7 @@ fn save_file(img: &RgbaImage) {
         eprintln!("failed to save screenshot to {path:?}: {e}");
     } else {
         eprintln!("saved: {}", path.display());
-        notify(&format!("Zapisano: {}", path.display()));
+        notify(&format!("Saved: {}", path.display()));
     }
 }
 

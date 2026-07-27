@@ -2,6 +2,10 @@
 name = "jushot"
 version = "0.1.0"
 edition = "2021"
+description = "Screenshot and annotation tool for Hyprland"
+license = "Apache-2.0"
+repository = "https://github.com/yuukinoe/jushot"
+readme = "README.md"
 
 [dependencies]
 gtk4 = "0.9"

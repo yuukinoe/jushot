@@ -108,7 +108,10 @@
               --set FONTCONFIG_FILE ${pkgs.fontconfig.out}/etc/fonts/fonts.conf
             )
           '';
-          meta.mainProgram = "jushot";
+          meta = {
+            mainProgram = "jushot";
+            license = pkgs.lib.licenses.asl20;
+          };
         };
       }
     );
