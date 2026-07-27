@@ -32,6 +32,7 @@ fn create_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
         .map(|_| {
             let window = ApplicationWindow::new(app);
             window.init_layer_shell();
+            window.set_namespace("jushot");
             window
         })
         .collect()
@@ -96,8 +97,55 @@ pub fn build_windows(app: &Application, state: Rc<RefCell<AppState>>) {
         key_controllers.push((window.clone(), keys));
         windows.push(window);
     }
+    initialize_pointer_focus(state, &windows);
     SESSION_WINDOWS.with(|session| *session.borrow_mut() = windows);
     SESSION_KEYS.with(|keys| *keys.borrow_mut() = key_controllers);
+}
+
+fn initialize_pointer_focus(state: Rc<RefCell<AppState>>, windows: &[ApplicationWindow]) {
+    let windows = windows
+        .iter()
+        .enumerate()
+        .map(|(index, window)| (index, window.downgrade()))
+        .collect::<Vec<_>>();
+    let mut attempts = 0;
+
+    // A surface mapped directly under a stationary pointer does not produce
+    // EventControllerMotion::enter reliably on every compositor. Ask GDK
+    // which of our surfaces owns the pointer after mapping and seed the
+    // shared monitor state without requiring the user to leave and re-enter.
+    glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        attempts += 1;
+        let pointer = gdk::Display::default()
+            .and_then(|display| display.default_seat())
+            .and_then(|seat| seat.pointer());
+        if let Some(pointer) = pointer {
+            let (pointer_surface, x, y) = pointer.surface_at_position();
+            if let Some(pointer_surface) = pointer_surface {
+                for (mon_idx, weak_window) in &windows {
+                    let Some(window) = weak_window.upgrade() else {
+                        continue;
+                    };
+                    if window.surface().as_ref() == Some(&pointer_surface) {
+                        let mut st = state.borrow_mut();
+                        st.last_global_pos = to_global(&st, *mon_idx, x, y);
+                        st.active_monitor = Some(*mon_idx);
+                        if let Some(area) = st.redraw_areas.get(*mon_idx) {
+                            area.grab_focus();
+                        }
+                        st.redraw_all();
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+        }
+
+        if attempts >= 15 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 fn build_window(
