@@ -22,27 +22,17 @@ const PALETTE: [(f64, f64, f64); 6] = [
 const CLICK_THRESHOLD: f64 = 6.0;
 
 thread_local! {
-    static RECYCLED_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
     static SESSION_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
     static SESSION_KEYS: RefCell<Vec<(ApplicationWindow, gtk::EventControllerKey)>> =
         const { RefCell::new(Vec::new()) };
 }
 
-fn acquire_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
-    let mut recycled = RECYCLED_WINDOWS.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
-    if recycled.len() != count {
-        for window in recycled.drain(..) {
-            window.close();
-        }
-    }
-    let mut recycled = recycled.into_iter();
+fn create_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
     (0..count)
         .map(|_| {
-            recycled.next().unwrap_or_else(|| {
-                let window = ApplicationWindow::new(app);
-                window.init_layer_shell();
-                window
-            })
+            let window = ApplicationWindow::new(app);
+            window.init_layer_shell();
+            window
         })
         .collect()
 }
@@ -69,7 +59,7 @@ fn bind_window_to_monitor(window: &ApplicationWindow, connector: &str) {
 /// this doesn't use GTK's built-in drag gesture.
 pub fn build_windows(app: &Application, state: Rc<RefCell<AppState>>) {
     let count = state.borrow().monitors.len();
-    let available_windows = acquire_windows(app, count);
+    let available_windows = create_windows(app, count);
     let texture_data = {
         let st = state.borrow();
         let full_image = &st.full_image;
@@ -131,14 +121,11 @@ fn build_window(
     // below) rather than being pinned to one window the whole time -- so
     // shortcuts work no matter which monitor you're pointing at, without
     // four windows fighting over an exclusive grab at once.
-    // The keyboard mode has to be selected before mapping the surface.
-    // Changing the first window to Exclusive only after `present()` is racy
-    // on some compositors and can leave the overlay without keyboard focus.
-    window.set_keyboard_mode(if mon_idx == 0 {
-        KeyboardMode::Exclusive
-    } else {
-        KeyboardMode::None
-    });
+    // Set this before mapping. Every monitor surface handles the same shared
+    // state, so whichever one the compositor focuses can process Escape.
+    // Toggling the mode from pointer enter/leave events proved racy when the
+    // windows were reused for a later session.
+    window.set_keyboard_mode(KeyboardMode::Exclusive);
 
     let mon_name = state.borrow().monitors[mon_idx].name.clone();
     bind_window_to_monitor(&window, &mon_name);
@@ -168,7 +155,7 @@ fn build_window(
 
     state.borrow_mut().redraw_areas.push(drawing_area.clone());
 
-    setup_pointer(&drawing_area, &window, state.clone(), mon_idx);
+    setup_pointer(&drawing_area, state.clone(), mon_idx);
     let keys = setup_keys(&window, state.clone());
 
     window.present();
@@ -191,12 +178,11 @@ pub fn recycle_session_windows() {
         }
     });
     let windows = SESSION_WINDOWS.with(|session| std::mem::take(&mut *session.borrow_mut()));
-    for window in &windows {
+    for window in windows {
         window.set_keyboard_mode(KeyboardMode::None);
-        window.set_visible(false);
         window.set_child(None::<&gtk::Widget>);
+        window.close();
     }
-    RECYCLED_WINDOWS.with(|pool| *pool.borrow_mut() = windows);
 }
 
 fn to_global(state: &AppState, mon_idx: usize, lx: f64, ly: f64) -> (f64, f64) {
@@ -204,12 +190,7 @@ fn to_global(state: &AppState, mon_idx: usize, lx: f64, ly: f64) -> (f64, f64) {
     (lx + mon.x as f64, ly + mon.y as f64)
 }
 
-fn setup_pointer(
-    area: &DrawingArea,
-    window: &ApplicationWindow,
-    state: Rc<RefCell<AppState>>,
-    mon_idx: usize,
-) {
+fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usize) {
     // -- motion + enter/leave: this is what makes cross-monitor dragging and
     // "active monitor" tracking work. Every one of our windows reports its
     // own motion whenever the cursor is physically over it, regardless of
@@ -219,7 +200,7 @@ fn setup_pointer(
     let motion = gtk::EventControllerMotion::new();
     {
         let state = state.clone();
-        let area = area.clone();
+        let area = area.downgrade();
         motion.connect_motion(move |_c, x, y| {
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
@@ -251,25 +232,19 @@ fn setup_pointer(
                 // Only the loupe on the monitor under the pointer changes.
                 // Redrawing every fullscreen surface here makes pointer motion
                 // visibly lag on multi-monitor setups.
-                area.queue_draw();
+                if let Some(area) = area.upgrade() {
+                    area.queue_draw();
+                }
             }
         });
     }
     {
         let state = state.clone();
-        let window = window.clone();
         motion.connect_enter(move |_c, x, y| {
             let mut st = state.borrow_mut();
             st.last_global_pos = to_global(&st, mon_idx, x, y);
             st.active_monitor = Some(mon_idx);
-            window.set_keyboard_mode(KeyboardMode::Exclusive);
             st.redraw_all();
-        });
-    }
-    {
-        let window = window.clone();
-        motion.connect_leave(move |_c| {
-            window.set_keyboard_mode(KeyboardMode::None);
         });
     }
     area.add_controller(motion);
@@ -277,14 +252,16 @@ fn setup_pointer(
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     {
         let state = state.clone();
-        let area = area.clone();
+        let area = area.downgrade();
         scroll.connect_scroll(move |_controller, _dx, dy| {
             let mut st = state.borrow_mut();
             if st.mode != SessionMode::ColorPicker && st.tool != Tool::Selection {
                 return glib::Propagation::Proceed;
             }
             if st.adjust_selection_zoom(dy) {
-                area.queue_draw();
+                if let Some(area) = area.upgrade() {
+                    area.queue_draw();
+                }
             }
             glib::Propagation::Stop
         });
@@ -299,7 +276,7 @@ fn setup_pointer(
     click.set_button(1);
     {
         let state = state.clone();
-        let area = area.clone();
+        let area = area.downgrade();
         click.connect_pressed(move |_g, _n, x, y| {
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
@@ -330,7 +307,9 @@ fn setup_pointer(
                     drop(st);
                     handle_toolbar_action(id, &state);
                 }
-                area.queue_draw();
+                if let Some(area) = area.upgrade() {
+                    area.queue_draw();
+                }
                 return;
             }
 
@@ -349,7 +328,9 @@ fn setup_pointer(
                 st.drag_start = Some(g);
                 st.pointer_down = true;
             }
-            area.queue_draw();
+            if let Some(area) = area.upgrade() {
+                area.queue_draw();
+            }
         });
     }
     {

@@ -157,7 +157,18 @@ fn capture_output(connection: &WayshotConnection, output: &OutputInfo) -> Result
     }
 
     let mmap = unsafe { Mmap::map(&file) }.context("failed to map screencopy SHM buffer")?;
-    rgba_from_shm(&mmap, format)
+    let image = rgba_from_shm(&mmap, format)?;
+    drop(mmap);
+
+    // Wayland proxy Drop does not send protocol destructor requests. Without
+    // these, every screenshot leaves frame/buffer/pool objects alive in the
+    // compositor for the lifetime of the resident connection.
+    frame.destroy();
+    buffer.destroy();
+    pool.destroy();
+    manager.destroy();
+
+    Ok(image)
 }
 
 fn ensure_supported_format(format: wl_shm::Format) -> Result<()> {
