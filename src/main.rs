@@ -213,6 +213,8 @@ fn run_resident(initial_mode: SessionMode) -> Result<()> {
     // GTK/GDK, themes and Wayland globals stay warm for the next invocation.
     let _hold = app.hold();
     let _ = gtk::gdk::Display::default();
+    capture::start_resident_capture_service()?;
+    profiling::mark("resident Wayland capture service ready");
     profiling::mark("resident GTK/GDK process ready");
 
     let empty: [&str; 0] = [];
@@ -236,56 +238,23 @@ fn activate_session(app: &gtk::Application, mode: SessionMode) {
 }
 
 fn start_capture_session(app: &gtk::Application, mode: SessionMode) -> Result<()> {
-    // Capture before presenting the actual overlay so it cannot capture
-    // itself. Only the tiny calibration markers are visible at this point.
-    let monitors = capture::get_monitors()?;
+    // Capture before presenting the overlay so it cannot capture itself.
+    let monitors = capture::resident_monitors()
+        .map(Ok)
+        .unwrap_or_else(capture::get_monitors)?;
     profiling::mark("monitor layout read");
     if monitors.is_empty() {
         anyhow::bail!("Wayland reported no monitors");
     }
-    const MARKER_LEFT: i32 = 0;
-
-    let markers = overlay::show_calibration_markers(app, &monitors, MARKER_LEFT);
-    profiling::mark("calibration markers visible");
-    const CALIBRATION_ATTEMPTS: usize = 3;
-    let mut calibrated_capture = None;
-    for attempt in 1..=CALIBRATION_ATTEMPTS {
-        let mut image = capture::capture_all_outputs(&monitors)?;
-        match capture::calibrate_monitor_channels(
-            &mut image,
-            &monitors,
-            MARKER_LEFT,
-            overlay::CALIBRATION_MARKER_SIZE,
-        ) {
-            Ok(()) => {
-                calibrated_capture = Some(image);
-                break;
-            }
-            Err(error) if attempt < CALIBRATION_ATTEMPTS => {
-                eprintln!(
-                    "warning: capture calibration attempt {attempt}/{CALIBRATION_ATTEMPTS} failed: {error}; retrying"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-            Err(error) => return Err(error).context("capture calibration failed"),
-        }
-    }
-    let mut full_image = calibrated_capture.context("capture calibration produced no image")?;
-    profiling::mark("all outputs captured and calibrated");
-    capture::repair_calibration_markers(
-        &mut full_image,
-        &monitors,
-        MARKER_LEFT,
-        overlay::CALIBRATION_MARKER_SIZE,
-    );
-    profiling::mark("calibration marker pixels repaired");
+    let full_image = capture::capture_all_outputs(&monitors)?;
+    profiling::mark("all outputs captured");
 
     let state = Rc::new(RefCell::new(AppState::new_with_mode(
         monitors, full_image, mode,
     )));
     profiling::mark("application state created");
 
-    overlay::build_windows(app, state.clone(), markers);
+    overlay::build_windows(app, state.clone());
     profiling::mark("overlay windows presented");
 
     if std::env::var_os("JUSHOT_PROFILE_REPEAT").is_some()

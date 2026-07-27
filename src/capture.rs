@@ -4,18 +4,30 @@ use image::RgbaImage;
 use libwayshot::reexport::Transform;
 use libwayshot::WayshotConnection;
 use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
 const WAYSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const MARKER_MATCH_RATIO: f64 = 0.70;
 
+struct CaptureRequest {
+    monitors: Vec<Monitor>,
+    reply: mpsc::SyncSender<Result<RgbaImage>>,
+}
+
+static CAPTURE_SERVICE: OnceLock<mpsc::Sender<CaptureRequest>> = OnceLock::new();
+static RESIDENT_MONITORS: OnceLock<Vec<Monitor>> = OnceLock::new();
+
 /// Reads the monitor layout directly from Wayland.
 pub fn get_monitors() -> Result<Vec<Monitor>> {
     let connection = WayshotConnection::new().context("failed to query outputs through Wayland")?;
     crate::profiling::mark("monitor Wayland connection created");
+    Ok(monitors_from_connection(&connection))
+}
 
-    Ok(connection
+fn monitors_from_connection(connection: &WayshotConnection) -> Vec<Monitor> {
+    connection
         .get_all_outputs()
         .iter()
         .map(|output| {
@@ -40,7 +52,51 @@ pub fn get_monitors() -> Result<Vec<Monitor>> {
                 transform,
             }
         })
-        .collect())
+        .collect()
+}
+
+pub fn start_resident_capture_service() -> Result<()> {
+    if CAPTURE_SERVICE.get().is_some() {
+        return Ok(());
+    }
+
+    let (request_sender, request_receiver) = mpsc::channel::<CaptureRequest>();
+    let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let connection = match WayshotConnection::new()
+            .context("failed to initialize resident Wayland capture")
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = ready_sender.send(Err(error));
+                return;
+            }
+        };
+        let monitors = monitors_from_connection(&connection);
+        if ready_sender.send(Ok(monitors)).is_err() {
+            return;
+        }
+
+        while let Ok(request) = request_receiver.recv() {
+            let result = capture_with_connection(&connection, &request.monitors);
+            let _ = request.reply.send(result);
+        }
+    });
+
+    let monitors = ready_receiver
+        .recv_timeout(WAYSHOT_TIMEOUT)
+        .context("resident capture service initialization timed out")??;
+    RESIDENT_MONITORS
+        .set(monitors)
+        .map_err(|_| anyhow::anyhow!("resident monitor cache was already initialized"))?;
+    CAPTURE_SERVICE
+        .set(request_sender)
+        .map_err(|_| anyhow::anyhow!("resident capture service was already initialized"))?;
+    Ok(())
+}
+
+pub fn resident_monitors() -> Option<Vec<Monitor>> {
+    RESIDENT_MONITORS.get().cloned()
 }
 
 fn transform_number(transform: Transform) -> i32 {
@@ -60,27 +116,49 @@ fn transform_number(transform: Transform) -> i32 {
 /// Captures every output through jushot's direct wlr-screencopy backend and
 /// assembles the compositor buffers into one logical desktop canvas.
 pub fn capture_all_outputs(monitors: &[Monitor]) -> Result<RgbaImage> {
+    if let Some(service) = CAPTURE_SERVICE.get() {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        service
+            .send(CaptureRequest {
+                monitors: monitors.to_vec(),
+                reply,
+            })
+            .context("resident capture service stopped")?;
+        return receive_capture(receiver);
+    }
+
     let monitors = monitors.to_vec();
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let result = (|| {
             let connection =
                 WayshotConnection::new().context("failed to connect to Wayland for capture")?;
-            let mut output_images = crate::wlr_capture::capture_outputs(&connection)?;
-            let captures = monitors
-                .iter()
-                .map(|monitor| {
-                    output_images
-                        .iter()
-                        .position(|(name, _)| name == &monitor.name)
-                        .map(|index| output_images.swap_remove(index).1)
-                })
-                .collect();
-            assemble_output_canvas(&monitors, captures)
+            capture_with_connection(&connection, &monitors)
         })();
         let _ = sender.send(result);
     });
 
+    receive_capture(receiver)
+}
+
+fn capture_with_connection(
+    connection: &WayshotConnection,
+    monitors: &[Monitor],
+) -> Result<RgbaImage> {
+    let mut output_images = crate::wlr_capture::capture_outputs(connection)?;
+    let captures = monitors
+        .iter()
+        .map(|monitor| {
+            output_images
+                .iter()
+                .position(|(name, _)| name == &monitor.name)
+                .map(|index| output_images.swap_remove(index).1)
+        })
+        .collect();
+    assemble_output_canvas(monitors, captures)
+}
+
+fn receive_capture(receiver: mpsc::Receiver<Result<RgbaImage>>) -> Result<RgbaImage> {
     match receiver.recv_timeout(WAYSHOT_TIMEOUT) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {

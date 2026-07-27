@@ -69,20 +69,31 @@ delegate_noop!(CaptureState: ignore WlBuffer);
 delegate_noop!(CaptureState: ignore ZwlrScreencopyManagerV1);
 
 pub fn capture_outputs(connection: &WayshotConnection) -> Result<Vec<(String, RgbaImage)>> {
-    connection
-        .get_all_outputs()
-        .iter()
-        .map(|output| {
-            capture_output(connection, output)
-                .map(|image| {
-                    (
-                        output.name.clone(),
-                        transform_image(image, output.transform),
-                    )
+    std::thread::scope(|scope| {
+        let jobs = connection
+            .get_all_outputs()
+            .iter()
+            .map(|output| {
+                scope.spawn(move || {
+                    capture_output(connection, output)
+                        .map(|image| {
+                            (
+                                output.name.clone(),
+                                transform_image(image, output.transform),
+                            )
+                        })
+                        .with_context(|| format!("failed to capture output {}", output.name))
                 })
-                .with_context(|| format!("failed to capture output {}", output.name))
-        })
-        .collect()
+            })
+            .collect::<Vec<_>>();
+
+        jobs.into_iter()
+            .map(|job| {
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("screencopy worker panicked"))?
+            })
+            .collect()
+    })
 }
 
 fn capture_output(connection: &WayshotConnection, output: &OutputInfo) -> Result<RgbaImage> {
