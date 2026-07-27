@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="."
+PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BINARY="$PROJECT_DIR/target/release/jushot"
 DESTINATION="/usr/local/bin/jushot"
+
+if command -v jushot >/dev/null 2>&1; then
+    echo "Stopping existing Jushot instance..."
+    jushot --quit || echo "Warning: Jushot could not be stopped." >&2
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "Error: cargo is not installed or not in PATH." >&2
