@@ -62,6 +62,15 @@ Enter       copy the current pixel
 Escape      cancel
 ```
 
+## Clipboard only
+
+```sh
+jushot --no-save
+```
+
+The editor works normally, but completing a selection only copies the PNG to
+the clipboard and does not create a file.
+
 ## AppImage
 
 ```sh
@@ -96,7 +105,8 @@ JUSHOT_PROFILE=1 jushot
 
 - `wl-copy` is used for clipboard output.
 - `notify-send` is used for notifications.
-- Text export expects DejaVu Sans Bold in a standard system font path.
+- The Nix package and AppImage include DejaVu Sans for consistent annotation
+  rendering.
 - Mixed-scale monitor layouts use the largest output scale for the combined
   capture.
 - Pixelation is applied during export; the live overlay only shows a

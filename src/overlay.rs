@@ -961,7 +961,11 @@ fn draw_annotation_selection(
     let _ = cr.restore();
 }
 
-fn draw_annotation(cr: &Context, ann: &Annotation, to_local: &impl Fn(f64, f64) -> (f64, f64)) {
+pub(crate) fn draw_annotation(
+    cr: &Context,
+    ann: &Annotation,
+    to_local: &impl Fn(f64, f64) -> (f64, f64),
+) {
     match ann {
         Annotation::Rectangle { rect, color } => {
             let (lx, ly) = to_local(rect.0, rect.1);

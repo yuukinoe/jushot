@@ -272,6 +272,8 @@ pub struct ToolbarButton {
 
 pub struct AppState {
     pub mode: SessionMode,
+    /// Whether automatic completion may also write a screenshot file.
+    pub save_enabled: bool,
     pub monitors: Vec<Monitor>,
     /// Merged screenshot of the whole layout as produced by libwayshot.
     pub full_image: RgbaImage,
@@ -328,12 +330,22 @@ impl AppState {
     }
 
     pub fn new_with_mode(monitors: Vec<Monitor>, full_image: RgbaImage, mode: SessionMode) -> Self {
+        Self::new_with_options(monitors, full_image, mode, true)
+    }
+
+    pub fn new_with_options(
+        monitors: Vec<Monitor>,
+        full_image: RgbaImage,
+        mode: SessionMode,
+        save_enabled: bool,
+    ) -> Self {
         let pixel_origin = crate::capture::canvas_origin(&monitors);
         let pixel_scale = crate::capture::canvas_scale(&monitors);
         let palette_buttons = crate::toolbar::layout_palette_buttons();
         let color_format_buttons = crate::toolbar::layout_color_format_buttons();
         Self {
             mode,
+            save_enabled,
             monitors,
             full_image,
             pixel_origin,

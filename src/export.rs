@@ -13,6 +13,7 @@ use std::io::Cursor;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Save,
     Copy,
@@ -92,9 +93,16 @@ pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
 
     let mut cropped = image::imageops::crop_imm(&st.full_image, cx, cy, cw, ch).to_image();
 
-    for ann in &st.annotations {
-        bake_annotation(&mut cropped, ann, scale, st.pixel_origin, cx, cy);
-    }
+    bake_annotations_cairo(
+        &mut cropped,
+        &st.annotations,
+        scale,
+        st.pixel_origin,
+        cx,
+        cy,
+    );
+
+    let action = effective_action(action, st.save_enabled);
 
     match action {
         Action::Save => save_file(&cropped),
@@ -108,6 +116,14 @@ pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
 
     drop(st);
     crate::finish_session(state);
+}
+
+fn effective_action(action: Action, save_enabled: bool) -> Action {
+    if !save_enabled && matches!(action, Action::Save | Action::Both) {
+        Action::Copy
+    } else {
+        action
+    }
 }
 
 pub fn finalize_color_pick(state: &Rc<RefCell<AppState>>, point: (f64, f64)) {
@@ -125,6 +141,114 @@ fn global_to_crop(g: (f64, f64), scale: f64, origin: (f64, f64), cx: u32, cy: u3
     let x = (g.0 * scale - origin.0).round() as i64 - cx as i64;
     let y = (g.1 * scale - origin.1).round() as i64 - cy as i64;
     (x as i32, y as i32)
+}
+
+fn bake_annotations_cairo(
+    img: &mut RgbaImage,
+    annotations: &[Annotation],
+    scale: f64,
+    origin: (f64, f64),
+    cx: u32,
+    cy: u32,
+) {
+    // Pixelation modifies the captured pixels. Draw it before the vector
+    // annotations so it cannot rasterize text or arrow edges placed on top.
+    for ann in annotations {
+        if let Annotation::Blur { rect } = ann {
+            let (x, y) = global_to_crop((rect.0, rect.1), scale, origin, cx, cy);
+            let w = ((rect.2 * scale).round() as i32).max(1);
+            let h = ((rect.3 * scale).round() as i32).max(1);
+            pixelate_region(img, x, y, w, h, 14);
+        }
+    }
+
+    let Ok(mut surface) = gtk::cairo::ImageSurface::create(
+        gtk::cairo::Format::ARgb32,
+        img.width() as i32,
+        img.height() as i32,
+    ) else {
+        eprintln!("warning: failed to create Cairo export surface");
+        return;
+    };
+    let stride = surface.stride() as usize;
+    {
+        let Ok(mut data) = surface.data() else {
+            eprintln!("warning: failed to access Cairo export surface");
+            return;
+        };
+        for y in 0..img.height() as usize {
+            for x in 0..img.width() as usize {
+                let [r, g, b, a] = img.get_pixel(x as u32, y as u32).0;
+                let premultiply = |channel: u8| ((channel as u16 * a as u16 + 127) / 255) as u8;
+                let offset = y * stride + x * 4;
+                #[cfg(target_endian = "little")]
+                data[offset..offset + 4].copy_from_slice(&[
+                    premultiply(b),
+                    premultiply(g),
+                    premultiply(r),
+                    a,
+                ]);
+                #[cfg(target_endian = "big")]
+                data[offset..offset + 4].copy_from_slice(&[
+                    a,
+                    premultiply(r),
+                    premultiply(g),
+                    premultiply(b),
+                ]);
+            }
+        }
+    }
+    surface.mark_dirty();
+
+    let Ok(cr) = gtk::cairo::Context::new(&surface) else {
+        eprintln!("warning: failed to create Cairo export context");
+        return;
+    };
+    cr.scale(scale, scale);
+    let crop_global_x = (origin.0 + cx as f64) / scale;
+    let crop_global_y = (origin.1 + cy as f64) / scale;
+    let to_local = |x: f64, y: f64| (x - crop_global_x, y - crop_global_y);
+    for ann in annotations {
+        if !matches!(ann, Annotation::Blur { .. }) {
+            crate::overlay::draw_annotation(&cr, ann, &to_local);
+        }
+    }
+    drop(cr);
+    surface.flush();
+
+    if let Ok(data) = surface.data() {
+        for y in 0..img.height() as usize {
+            for x in 0..img.width() as usize {
+                let offset = y * stride + x * 4;
+                #[cfg(target_endian = "little")]
+                let (r, g, b, a) = (
+                    data[offset + 2],
+                    data[offset + 1],
+                    data[offset],
+                    data[offset + 3],
+                );
+                #[cfg(target_endian = "big")]
+                let (r, g, b, a) = (
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                    data[offset],
+                );
+                let unpremultiply = |channel: u8| {
+                    if a == 0 {
+                        0
+                    } else {
+                        ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+                    }
+                };
+                img.put_pixel(
+                    x as u32,
+                    y as u32,
+                    Rgba([unpremultiply(r), unpremultiply(g), unpremultiply(b), a]),
+                );
+            }
+        }
+    };
 }
 
 fn to_rgba8(c: (f64, f64, f64)) -> Rgba<u8> {
@@ -403,4 +527,54 @@ fn copy_text(text: &str) {
 
 fn notify(msg: &str) {
     let _ = Command::new("notify-send").args(["jushot", msg]).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cairo_export_preserves_pixels_and_renders_preview_annotations() {
+        let background = Rgba([21, 42, 63, 255]);
+        let mut image = RgbaImage::from_pixel(160, 100, background);
+        let annotations = vec![
+            Annotation::Arrow {
+                from: (10.0, 70.0),
+                to: (80.0, 70.0),
+                color: (1.0, 0.0, 0.0),
+            },
+            Annotation::Text {
+                pos: (8.0, 8.0),
+                text: "Test".into(),
+                color: (1.0, 0.0, 0.0),
+            },
+            Annotation::Step {
+                pos: (125.0, 55.0),
+                number: 1,
+                color: (1.0, 0.0, 0.0),
+            },
+        ];
+
+        bake_annotations_cairo(&mut image, &annotations, 1.0, (0.0, 0.0), 0, 0);
+
+        assert_eq!(*image.get_pixel(159, 99), background);
+        let red_pixels = image
+            .pixels()
+            .filter(|pixel| pixel[0] > 180 && pixel[1] < 100 && pixel[2] < 100)
+            .count();
+        let white_pixels = image
+            .pixels()
+            .filter(|pixel| pixel[0] > 220 && pixel[1] > 220 && pixel[2] > 220)
+            .count();
+        assert!(red_pixels > 200);
+        assert!(white_pixels > 20);
+    }
+
+    #[test]
+    fn no_save_turns_file_actions_into_clipboard_only() {
+        assert_eq!(effective_action(Action::Both, false), Action::Copy);
+        assert_eq!(effective_action(Action::Save, false), Action::Copy);
+        assert_eq!(effective_action(Action::Both, true), Action::Both);
+        assert_eq!(effective_action(Action::Copy, false), Action::Copy);
+    }
 }

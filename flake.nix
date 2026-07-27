@@ -44,6 +44,9 @@
           isGraphical = true;
           gtk3 = gtk4Wayland;
         };
+        bundledFontsConf = pkgs.makeFontsConf {
+          fontDirectories = [ pkgs.dejavu_fonts ];
+        };
       in
       {
         devShells.default = pkgs.mkShell {
@@ -105,7 +108,7 @@
                 pkgs.wl-clipboard
                 pkgs.libnotify
               ]}
-              --set FONTCONFIG_FILE ${pkgs.fontconfig.out}/etc/fonts/fonts.conf
+              --set FONTCONFIG_FILE ${bundledFontsConf}
             )
           '';
           meta = {

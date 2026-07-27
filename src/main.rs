@@ -75,6 +75,7 @@ const APP_ID: &str = "com.jukis.jushot";
 const RESIDENT_ARG: &str = "--resident";
 const QUIT_ARG: &str = "--quit";
 const COLOR_PICKER_ARG: &str = "--color-picker";
+const NO_SAVE_ARG: &str = "--no-save";
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
@@ -87,14 +88,15 @@ fn main() -> Result<()> {
     } else {
         SessionMode::Screenshot
     };
+    let save_enabled = !args.iter().any(|arg| arg == NO_SAVE_ARG);
     if args.iter().any(|arg| arg == RESIDENT_ARG) {
-        return run_resident(mode);
+        return run_resident(mode, save_enabled);
     }
     if args.iter().any(|arg| arg == QUIT_ARG) {
         return quit_resident();
     }
 
-    activate_or_start_resident(mode)
+    activate_or_start_resident(mode, save_enabled)
 }
 
 fn configure_gsk_renderer() {
@@ -121,15 +123,16 @@ fn quit_resident() -> Result<()> {
     Ok(())
 }
 
-fn activate_or_start_resident(mode: SessionMode) -> Result<()> {
+fn activate_or_start_resident(mode: SessionMode, save_enabled: bool) -> Result<()> {
     let app = gtk::Application::builder().application_id(APP_ID).build();
     profiling::mark("GTK application created");
     app.register(None::<&gtk::gio::Cancellable>)?;
     profiling::mark("application registered");
     if app.is_remote() {
-        match mode {
-            SessionMode::Screenshot => app.activate(),
-            SessionMode::ColorPicker => app.activate_action("color-picker", None),
+        match (mode, save_enabled) {
+            (SessionMode::Screenshot, true) => app.activate(),
+            (SessionMode::Screenshot, false) => app.activate_action("screenshot-no-save", None),
+            (SessionMode::ColorPicker, _) => app.activate_action("color-picker", None),
         }
         profiling::mark("resident process activated");
         // See quit_resident(): this client intentionally never enters the GTK
@@ -158,6 +161,9 @@ fn activate_or_start_resident(mode: SessionMode) -> Result<()> {
     if mode == SessionMode::ColorPicker {
         command.arg(COLOR_PICKER_ARG);
     }
+    if !save_enabled {
+        command.arg(NO_SAVE_ARG);
+    }
     if profiling::enabled() {
         command.stderr(Stdio::inherit());
     } else {
@@ -170,7 +176,7 @@ fn activate_or_start_resident(mode: SessionMode) -> Result<()> {
     Ok(())
 }
 
-fn run_resident(initial_mode: SessionMode) -> Result<()> {
+fn run_resident(initial_mode: SessionMode, initial_save_enabled: bool) -> Result<()> {
     let app = gtk::Application::builder().application_id(APP_ID).build();
     let quit = gtk::gio::SimpleAction::new("quit", None);
     {
@@ -182,29 +188,41 @@ fn run_resident(initial_mode: SessionMode) -> Result<()> {
     }
     app.add_action(&quit);
 
-    let first_activation = Rc::new(Cell::new(Some(initial_mode)));
+    let first_activation = Rc::new(Cell::new(Some((initial_mode, initial_save_enabled))));
     app.connect_activate({
         let first_activation = first_activation.clone();
         move |app| {
-            let mode = first_activation.take().unwrap_or(SessionMode::Screenshot);
-            activate_session(app, mode);
+            let (mode, save_enabled) = first_activation
+                .take()
+                .unwrap_or((SessionMode::Screenshot, true));
+            activate_session(app, mode, save_enabled);
         }
     });
+
+    let screenshot_no_save = gtk::gio::SimpleAction::new("screenshot-no-save", None);
+    {
+        let app = app.clone();
+        screenshot_no_save.connect_activate(move |_, _| {
+            activate_session(&app, SessionMode::Screenshot, false);
+        });
+    }
+    app.add_action(&screenshot_no_save);
 
     let color_picker = gtk::gio::SimpleAction::new("color-picker", None);
     {
         let app = app.clone();
         color_picker.connect_activate(move |_, _| {
-            activate_session(&app, SessionMode::ColorPicker);
+            activate_session(&app, SessionMode::ColorPicker, false);
         });
     }
     app.add_action(&color_picker);
 
     app.register(None::<&gtk::gio::Cancellable>)?;
     if app.is_remote() {
-        match initial_mode {
-            SessionMode::Screenshot => app.activate(),
-            SessionMode::ColorPicker => app.activate_action("color-picker", None),
+        match (initial_mode, initial_save_enabled) {
+            (SessionMode::Screenshot, true) => app.activate(),
+            (SessionMode::Screenshot, false) => app.activate_action("screenshot-no-save", None),
+            (SessionMode::ColorPicker, _) => app.activate_action("color-picker", None),
         }
         return Ok(());
     }
@@ -222,7 +240,7 @@ fn run_resident(initial_mode: SessionMode) -> Result<()> {
     Ok(())
 }
 
-fn activate_session(app: &gtk::Application, mode: SessionMode) {
+fn activate_session(app: &gtk::Application, mode: SessionMode, save_enabled: bool) {
     if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -230,14 +248,18 @@ fn activate_session(app: &gtk::Application, mode: SessionMode) {
         SessionMode::Screenshot => "screenshot activation received",
         SessionMode::ColorPicker => "color picker activation received",
     });
-    if let Err(error) = start_capture_session(app, mode) {
+    if let Err(error) = start_capture_session(app, mode, save_enabled) {
         eprintln!("jushot: {error:#}");
         close_all_windows();
         SESSION_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
-fn start_capture_session(app: &gtk::Application, mode: SessionMode) -> Result<()> {
+fn start_capture_session(
+    app: &gtk::Application,
+    mode: SessionMode,
+    save_enabled: bool,
+) -> Result<()> {
     // Capture before presenting the overlay so it cannot capture itself.
     let monitors = capture::resident_monitors()
         .map(Ok)
@@ -249,8 +271,11 @@ fn start_capture_session(app: &gtk::Application, mode: SessionMode) -> Result<()
     let full_image = capture::capture_all_outputs(&monitors)?;
     profiling::mark("all outputs captured");
 
-    let state = Rc::new(RefCell::new(AppState::new_with_mode(
-        monitors, full_image, mode,
+    let state = Rc::new(RefCell::new(AppState::new_with_options(
+        monitors,
+        full_image,
+        mode,
+        save_enabled,
     )));
     profiling::mark("application state created");
 
