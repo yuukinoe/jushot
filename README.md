@@ -32,6 +32,8 @@ Własny, wielomonitorowy odpowiednik ShareX dla Hyprlanda, napisany w Ruście.
 ## Sterowanie (klawisze takie same jak w Twoim configu Satty)
 
 - `p` / `c` — narzędzie zaznaczenia (odpowiednik "pointer"/"crop")
+- rolka myszy przy aktywnym `Select` — zmień powiększenie okrągłej lupy
+  pikselowej (`4×`–`24×`)
 - `r` — prostokąt
 - `z` — strzałka
 - `u` — blur/pikselacja
@@ -40,6 +42,11 @@ Własny, wielomonitorowy odpowiednik ShareX dla Hyprlanda, napisany w Ruście.
 - `Enter` — kopiuj zaznaczenie do schowka i zakończ (jak Twój
   `actions-on-enter = ["save-to-clipboard"]`)
 - `Escape` — anuluj i zamknij bez zapisu
+- `PPM` — anuluj aktualnie przeciągane narzędzie lub wpisywany tekst; jeśli
+  żadna operacja nie trwa, anuluj cały zrzut
+- `LPM` na istniejącej adnotacji przy aktywnym tym samym narzędziu —
+  zaznacz i przeciągnij element; przerywana ramka pokazuje zaznaczenie
+- `Delete` — usuń zaznaczoną adnotację
 
 Po zaznaczeniu myszką pojawia się mini-toolbar pod (albo nad, jeśli brak
 miejsca) zaznaczeniem: **Zapisz / Kopiuj / Rect / Strzałka / Blur / Tekst /

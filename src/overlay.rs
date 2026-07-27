@@ -295,7 +295,9 @@ fn setup_pointer(
             let g = to_global(&st, mon_idx, x, y);
             st.last_global_pos = g;
 
-            if st.dragging_palette {
+            if st.annotation_drag.is_some() {
+                st.update_annotation_drag(g);
+            } else if st.dragging_palette {
                 if let Some(anchor_pt) = st.palette_drag_anchor {
                     let dx = g.0 - anchor_pt.0;
                     let dy = g.1 - anchor_pt.1;
@@ -333,12 +335,28 @@ fn setup_pointer(
     }
     area.add_controller(motion);
 
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    {
+        let state = state.clone();
+        scroll.connect_scroll(move |_controller, _dx, dy| {
+            let mut st = state.borrow_mut();
+            if st.tool != Tool::Selection {
+                return glib::Propagation::Proceed;
+            }
+            if st.adjust_selection_zoom(dy) {
+                st.redraw_all();
+            }
+            glib::Propagation::Stop
+        });
+    }
+    area.add_controller(scroll);
+
     // -- press/release: just flip shared booleans. Which physical window's
     // controller fires doesn't matter -- the state is shared, and
     // last_global_pos (kept current by whichever window's motion handler is
     // active) is used instead of this event's own local coordinates.
     let click = gtk::GestureClick::new();
-    click.set_button(0); // any button
+    click.set_button(1);
     {
         let state = state.clone();
         let area = area.clone();
@@ -363,6 +381,11 @@ fn setup_pointer(
                 return;
             }
 
+            if st.begin_annotation_drag(g) {
+                st.redraw_all();
+                return;
+            }
+
             // Drawing tools work directly on the frozen screenshot at any
             // time -- no need to make a selection first.
             if st.tool == Tool::Text {
@@ -381,6 +404,12 @@ fn setup_pointer(
         click.connect_released(move |_g, _n, x, y| {
             let mut st = state.borrow_mut();
             let _ = (x, y); // see comment above: last_global_pos is authoritative
+
+            if st.annotation_drag.is_some() {
+                st.finish_annotation_drag();
+                st.redraw_all();
+                return;
+            }
 
             if st.dragging_palette {
                 st.dragging_palette = false;
@@ -423,6 +452,7 @@ fn setup_pointer(
                     let rect = AppState::normalize(start, end);
                     let color = st.current_color;
                     st.annotations.push(Annotation::Rectangle { rect, color });
+                    st.select_last_annotation();
                 }
                 Tool::Arrow => {
                     let color = st.current_color;
@@ -431,10 +461,12 @@ fn setup_pointer(
                         to: end,
                         color,
                     });
+                    st.select_last_annotation();
                 }
                 Tool::Blur => {
                     let rect = AppState::normalize(start, end);
                     st.annotations.push(Annotation::Blur { rect });
+                    st.select_last_annotation();
                 }
                 Tool::Text => {}
             }
@@ -442,6 +474,23 @@ fn setup_pointer(
         });
     }
     area.add_controller(click);
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let state = state.clone();
+        right_click.connect_pressed(move |_gesture, _n, _x, _y| {
+            let mut st = state.borrow_mut();
+            if st.cancel_pending_operation() {
+                st.redraw_all();
+                return;
+            }
+
+            drop(st);
+            export::finalize(&state, export::Action::Cancel);
+        });
+    }
+    area.add_controller(right_click);
 }
 
 fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
@@ -450,11 +499,11 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
         "copy" => export::finalize(state, export::Action::Copy),
         "done" => export::finalize(state, export::Action::Both),
         "cancel" => export::finalize(state, export::Action::Cancel),
-        "rect" => state.borrow_mut().tool = Tool::Rectangle,
-        "arrow" => state.borrow_mut().tool = Tool::Arrow,
-        "blur" => state.borrow_mut().tool = Tool::Blur,
-        "text" => state.borrow_mut().tool = Tool::Text,
-        "sel" => state.borrow_mut().tool = Tool::Selection,
+        "rect" => state.borrow_mut().set_tool(Tool::Rectangle),
+        "arrow" => state.borrow_mut().set_tool(Tool::Arrow),
+        "blur" => state.borrow_mut().set_tool(Tool::Blur),
+        "text" => state.borrow_mut().set_tool(Tool::Text),
+        "sel" => state.borrow_mut().set_tool(Tool::Selection),
         _ => {}
     }
 }
@@ -472,6 +521,7 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
                     if !text.is_empty() {
                         let color = st.current_color;
                         st.annotations.push(Annotation::Text { pos, text, color });
+                        st.select_last_annotation();
                     }
                     st.pending_text_pos = None;
                     st.pending_text_buffer.clear();
@@ -506,11 +556,17 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
                 export::finalize(&state, export::Action::Copy);
                 return glib::Propagation::Stop;
             }
-            gdk::Key::p | gdk::Key::c => st.tool = Tool::Selection,
-            gdk::Key::r => st.tool = Tool::Rectangle,
-            gdk::Key::z => st.tool = Tool::Arrow,
-            gdk::Key::u => st.tool = Tool::Blur,
-            gdk::Key::t => st.tool = Tool::Text,
+            gdk::Key::Delete => {
+                if st.delete_selected_annotation() {
+                    st.redraw_all();
+                    return glib::Propagation::Stop;
+                }
+            }
+            gdk::Key::p | gdk::Key::c => st.set_tool(Tool::Selection),
+            gdk::Key::r => st.set_tool(Tool::Rectangle),
+            gdk::Key::z => st.set_tool(Tool::Arrow),
+            gdk::Key::u => st.set_tool(Tool::Blur),
+            gdk::Key::t => st.set_tool(Tool::Text),
             gdk::Key::_1 => st.current_color = PALETTE[0],
             gdk::Key::_2 => st.current_color = PALETTE[1],
             gdk::Key::_3 => st.current_color = PALETTE[2],
@@ -561,6 +617,13 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     for ann in &st.annotations {
         draw_annotation(cr, ann, &to_local);
     }
+    if let Some(annotation) = st
+        .selected_annotation
+        .and_then(|index| st.annotations.get(index))
+        .filter(|annotation| annotation.tool() == st.tool)
+    {
+        draw_annotation_selection(cr, annotation, &to_local);
+    }
 
     // live preview while dragging a shape tool
     if st.tool != Tool::Selection {
@@ -605,6 +668,10 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         let _ = cr.show_text(&format!("{}_", st.pending_text_buffer));
     }
 
+    if st.tool == Tool::Selection && st.active_monitor == Some(mon_idx) {
+        draw_selection_loupe(cr, w, h, &st, mon);
+    }
+
     // Active-monitor indicator: a bright border around whichever monitor
     // the cursor is currently over.
     if st.active_monitor == Some(mon_idx) {
@@ -615,7 +682,7 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     }
 
     if !st.toolbar_buttons.is_empty() {
-        toolbar::draw_toolbar(cr, &st.toolbar_buttons, to_local);
+        toolbar::draw_toolbar(cr, &st.toolbar_buttons, None, to_local);
     }
 
     // The palette always renders on whichever monitor it's currently
@@ -624,8 +691,282 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     if anchor_mon == mon_idx {
         let anchor = st.palette_anchor();
         let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
-        toolbar::draw_toolbar(cr, &palette, to_local);
+        let active_tool = match st.tool {
+            Tool::Selection => "sel",
+            Tool::Rectangle => "rect",
+            Tool::Arrow => "arrow",
+            Tool::Blur => "blur",
+            Tool::Text => "text",
+        };
+        toolbar::draw_toolbar(cr, &palette, Some(active_tool), to_local);
     }
+}
+
+fn draw_selection_loupe(cr: &Context, w: f64, h: f64, st: &AppState, mon: &crate::state::Monitor) {
+    const RADIUS: f64 = 92.0;
+    const CURSOR_GAP: f64 = 24.0;
+    const EDGE_MARGIN: f64 = 10.0;
+
+    let cursor_x = st.last_global_pos.0 - mon.x as f64;
+    let cursor_y = st.last_global_pos.1 - mon.y as f64;
+    let place_axis = |cursor: f64, extent: f64| {
+        let after = cursor + CURSOR_GAP + RADIUS;
+        let before = cursor - CURSOR_GAP - RADIUS;
+        let preferred = if after + RADIUS <= extent - EDGE_MARGIN {
+            after
+        } else {
+            before
+        };
+        if extent >= 2.0 * (RADIUS + EDGE_MARGIN) {
+            preferred.clamp(RADIUS + EDGE_MARGIN, extent - RADIUS - EDGE_MARGIN)
+        } else {
+            extent / 2.0
+        }
+    };
+    let center_x = place_axis(cursor_x, w);
+    let center_y = place_axis(cursor_y, h);
+
+    let source_x = (st.last_global_pos.0 * st.pixel_scale - st.pixel_origin.0).floor() as i64;
+    let source_y = (st.last_global_pos.1 * st.pixel_scale - st.pixel_origin.1).floor() as i64;
+    let cell_size = st.selection_zoom / st.pixel_scale;
+    let cells_each_side = (RADIUS / cell_size).ceil() as i64 + 1;
+
+    let _ = cr.save();
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+    cr.arc(
+        center_x + 3.0,
+        center_y + 5.0,
+        RADIUS + 4.0,
+        0.0,
+        std::f64::consts::TAU,
+    );
+    let _ = cr.fill();
+
+    cr.arc(center_x, center_y, RADIUS, 0.0, std::f64::consts::TAU);
+    cr.clip();
+    cr.set_source_rgb(0.04, 0.04, 0.05);
+    let _ = cr.paint();
+    cr.set_antialias(gtk::cairo::Antialias::None);
+
+    for py in source_y - cells_each_side..=source_y + cells_each_side {
+        for px in source_x - cells_each_side..=source_x + cells_each_side {
+            if px < 0
+                || py < 0
+                || px >= st.full_image.width() as i64
+                || py >= st.full_image.height() as i64
+            {
+                continue;
+            }
+            let pixel = st.full_image.get_pixel(px as u32, py as u32).0;
+            cr.set_source_rgb(
+                pixel[0] as f64 / 255.0,
+                pixel[1] as f64 / 255.0,
+                pixel[2] as f64 / 255.0,
+            );
+            let x = center_x + (px - source_x) as f64 * cell_size - cell_size / 2.0;
+            let y = center_y + (py - source_y) as f64 * cell_size - cell_size / 2.0;
+            cr.rectangle(x, y, cell_size + 0.5, cell_size + 0.5);
+            let _ = cr.fill();
+        }
+    }
+
+    if cell_size >= 3.0 {
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
+        cr.set_line_width(1.0);
+        for offset in -cells_each_side..=cells_each_side + 1 {
+            let line = offset as f64 * cell_size - cell_size / 2.0;
+            cr.move_to(center_x - RADIUS, center_y + line);
+            cr.line_to(center_x + RADIUS, center_y + line);
+            cr.move_to(center_x + line, center_y - RADIUS);
+            cr.line_to(center_x + line, center_y + RADIUS);
+        }
+        let _ = cr.stroke();
+    }
+
+    cr.set_antialias(gtk::cairo::Antialias::Default);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+    cr.set_line_width(2.0);
+    cr.rectangle(
+        center_x - cell_size / 2.0,
+        center_y - cell_size / 2.0,
+        cell_size,
+        cell_size,
+    );
+    let _ = cr.stroke();
+
+    let monitor_rect = crate::capture::monitor_pixel_rect(mon, st.pixel_origin, st.pixel_scale);
+    let label = format!(
+        "{:.0}×   px {}, {}",
+        st.selection_zoom,
+        source_x - monitor_rect.0,
+        source_y - monitor_rect.1
+    );
+    let _ = cr.restore();
+
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.95);
+    cr.set_line_width(5.0);
+    cr.arc(center_x, center_y, RADIUS, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+    cr.set_line_width(2.5);
+    cr.arc(center_x, center_y, RADIUS - 1.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.stroke();
+
+    draw_loupe_label(cr, w, h, center_x, center_y, RADIUS, &label);
+}
+
+fn draw_loupe_label(
+    cr: &Context,
+    viewport_width: f64,
+    viewport_height: f64,
+    loupe_x: f64,
+    loupe_y: f64,
+    loupe_radius: f64,
+    label: &str,
+) {
+    const HORIZONTAL_PADDING: f64 = 13.0;
+    const BOX_HEIGHT: f64 = 30.0;
+
+    cr.select_font_face(
+        "sans-serif",
+        gtk::cairo::FontSlant::Normal,
+        gtk::cairo::FontWeight::Bold,
+    );
+    cr.set_font_size(12.0);
+    let Ok(extents) = cr.text_extents(label) else {
+        return;
+    };
+    let box_width = extents.width() + HORIZONTAL_PADDING * 2.0;
+    let (box_x, box_y) = loupe_label_position(
+        loupe_x,
+        loupe_y,
+        loupe_radius,
+        box_width,
+        BOX_HEIGHT,
+        viewport_width,
+        viewport_height,
+    );
+
+    rounded_rect_path(
+        cr,
+        box_x + 2.0,
+        box_y + 3.0,
+        box_width,
+        BOX_HEIGHT,
+        BOX_HEIGHT / 2.0,
+    );
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.4);
+    let _ = cr.fill();
+
+    rounded_rect_path(cr, box_x, box_y, box_width, BOX_HEIGHT, BOX_HEIGHT / 2.0);
+    cr.set_source_rgba(0.04, 0.05, 0.07, 0.96);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98);
+    cr.move_to(
+        box_x + (box_width - extents.width()) / 2.0 - extents.x_bearing(),
+        box_y + (BOX_HEIGHT - extents.height()) / 2.0 - extents.y_bearing(),
+    );
+    let _ = cr.show_text(label);
+}
+
+fn loupe_label_position(
+    loupe_x: f64,
+    loupe_y: f64,
+    loupe_radius: f64,
+    box_width: f64,
+    box_height: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+) -> (f64, f64) {
+    const GAP: f64 = 8.0;
+    const MARGIN: f64 = 8.0;
+
+    let centered_x = (loupe_x - box_width / 2.0)
+        .clamp(MARGIN, (viewport_width - box_width - MARGIN).max(MARGIN));
+    let below_y = loupe_y + loupe_radius + GAP;
+    if below_y + box_height <= viewport_height - MARGIN {
+        return (centered_x, below_y);
+    }
+
+    let above_y = loupe_y - loupe_radius - GAP - box_height;
+    if above_y >= MARGIN {
+        return (centered_x, above_y);
+    }
+
+    let centered_y = (loupe_y - box_height / 2.0)
+        .clamp(MARGIN, (viewport_height - box_height - MARGIN).max(MARGIN));
+    let right_x = loupe_x + loupe_radius + GAP;
+    if right_x + box_width <= viewport_width - MARGIN {
+        return (right_x, centered_y);
+    }
+
+    let left_x = loupe_x - loupe_radius - GAP - box_width;
+    if left_x >= MARGIN {
+        return (left_x, centered_y);
+    }
+
+    (centered_x, centered_y)
+}
+
+fn rounded_rect_path(cr: &Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
+    cr.new_sub_path();
+    cr.arc(
+        x + width - radius,
+        y + radius,
+        radius,
+        -std::f64::consts::FRAC_PI_2,
+        0.0,
+    );
+    cr.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+    );
+    cr.arc(
+        x + radius,
+        y + height - radius,
+        radius,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + radius,
+        y + radius,
+        radius,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    );
+    cr.close_path();
+}
+
+fn draw_annotation_selection(
+    cr: &Context,
+    annotation: &Annotation,
+    to_local: &impl Fn(f64, f64) -> (f64, f64),
+) {
+    let bounds = annotation.bounds();
+    let padding = 6.0;
+    let (lx, ly) = to_local(bounds.0 - padding, bounds.1 - padding);
+    let width = bounds.2 + padding * 2.0;
+    let height = bounds.3 + padding * 2.0;
+
+    let _ = cr.save();
+    cr.set_dash(&[5.0, 4.0], 0.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.9);
+    cr.set_line_width(3.5);
+    cr.rectangle(lx, ly, width, height);
+    let _ = cr.stroke();
+    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+    cr.set_line_width(1.8);
+    cr.rectangle(lx, ly, width, height);
+    let _ = cr.stroke();
+    let _ = cr.restore();
 }
 
 fn draw_annotation(cr: &Context, ann: &Annotation, to_local: &impl Fn(f64, f64) -> (f64, f64)) {
@@ -677,5 +1018,30 @@ fn draw_annotation(cr: &Context, ann: &Annotation, to_local: &impl Fn(f64, f64) 
             cr.move_to(lx, ly + 20.0);
             let _ = cr.show_text(text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loupe_label_position;
+
+    #[test]
+    fn loupe_label_prefers_below_then_above() {
+        assert_eq!(
+            loupe_label_position(250.0, 150.0, 92.0, 120.0, 30.0, 500.0, 500.0),
+            (190.0, 250.0)
+        );
+        assert_eq!(
+            loupe_label_position(250.0, 430.0, 92.0, 120.0, 30.0, 500.0, 500.0),
+            (190.0, 300.0)
+        );
+    }
+
+    #[test]
+    fn loupe_label_uses_a_side_when_vertical_space_is_unavailable() {
+        assert_eq!(
+            loupe_label_position(100.0, 100.0, 92.0, 120.0, 30.0, 500.0, 200.0),
+            (200.0, 85.0)
+        );
     }
 }

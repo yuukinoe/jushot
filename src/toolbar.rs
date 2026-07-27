@@ -5,6 +5,8 @@ const BTN_W: f64 = 64.0;
 const BTN_H: f64 = 32.0;
 const GAP: f64 = 6.0;
 const PAD: f64 = 8.0;
+const LABEL_HORIZONTAL_PAD: f64 = 22.0;
+const APPROX_GLYPH_W: f64 = 7.5;
 
 const BUTTONS: &[(&str, &str)] = &[
     ("save", "Save"),
@@ -21,7 +23,6 @@ const BUTTONS: &[(&str, &str)] = &[
 /// below the selection (or above it, if there isn't room below).
 pub fn layout_toolbar(selection: GlobalRect, screen_h: f64) -> Vec<ToolbarButton> {
     let (sx, sy, _sw, sh) = selection;
-    let total_w = BUTTONS.len() as f64 * (BTN_W + GAP) - GAP + 2.0 * PAD;
     let bar_h = BTN_H + 2.0 * PAD;
 
     let bar_x = sx;
@@ -34,16 +35,14 @@ pub fn layout_toolbar(selection: GlobalRect, screen_h: f64) -> Vec<ToolbarButton
     let mut out = Vec::new();
     let mut x = bar_x + PAD;
     for (id, label) in BUTTONS {
+        let width = button_width(id, label);
         out.push(ToolbarButton {
             id,
             label,
-            rect: (x, bar_y + PAD, BTN_W, BTN_H),
+            rect: (x, bar_y + PAD, width, BTN_H),
         });
-        x += BTN_W + GAP;
+        x += width + GAP;
     }
-    // stash the full bar background rect as an extra synthetic "background"
-    // entry the caller can use for drawing; we recompute it in draw_toolbar
-    let _ = total_w;
     out
 }
 
@@ -65,6 +64,7 @@ pub fn bar_background(buttons: &[ToolbarButton]) -> GlobalRect {
 pub fn draw_toolbar(
     cr: &Context,
     buttons: &[ToolbarButton],
+    active_id: Option<&str>,
     local: impl Fn(f64, f64) -> (f64, f64),
 ) {
     if buttons.is_empty() {
@@ -78,15 +78,31 @@ pub fn draw_toolbar(
 
     for b in buttons {
         let (lx, ly) = local(b.rect.0, b.rect.1);
-        cr.set_source_rgba(0.2, 0.2, 0.24, 1.0);
+        let active = active_id == Some(b.id);
+        if active {
+            cr.set_source_rgba(0.12, 0.46, 0.82, 1.0);
+        } else {
+            cr.set_source_rgba(0.2, 0.2, 0.24, 1.0);
+        }
         rounded_rect(cr, lx, ly, b.rect.2, b.rect.3, 6.0);
         let _ = cr.fill();
+
+        if active {
+            cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+            cr.set_line_width(2.0);
+            rounded_rect(cr, lx + 1.0, ly + 1.0, b.rect.2 - 2.0, b.rect.3 - 2.0, 5.0);
+            let _ = cr.stroke();
+        }
 
         cr.set_source_rgba(0.95, 0.95, 0.95, 1.0);
         cr.select_font_face(
             "sans-serif",
             gtk::cairo::FontSlant::Normal,
-            gtk::cairo::FontWeight::Normal,
+            if active {
+                gtk::cairo::FontWeight::Bold
+            } else {
+                gtk::cairo::FontWeight::Normal
+            },
         );
         cr.set_font_size(12.0);
         if let Ok(ext) = cr.text_extents(b.label) {
@@ -143,6 +159,22 @@ const PALETTE_BUTTONS: &[(&str, &str)] = &[
 
 const HANDLE_W: f64 = 22.0;
 
+fn button_width(id: &str, label: &str) -> f64 {
+    if id == PALETTE_HANDLE_ID {
+        HANDLE_W
+    } else {
+        (label.chars().count() as f64 * APPROX_GLYPH_W + LABEL_HORIZONTAL_PAD).max(BTN_W)
+    }
+}
+
+pub fn palette_width() -> f64 {
+    PALETTE_BUTTONS
+        .iter()
+        .map(|(id, label)| button_width(id, label))
+        .sum::<f64>()
+        + GAP * PALETTE_BUTTONS.len().saturating_sub(1) as f64
+}
+
 /// Layout of the palette *relative to its own anchor point* (i.e. as if the
 /// anchor were (0, 0)). Call `resolve_palette` with the live anchor
 /// (`AppState::palette_anchor`) to get actual global-space hitboxes -- this
@@ -152,11 +184,7 @@ pub fn layout_palette_buttons() -> Vec<ToolbarButton> {
     let mut out = Vec::new();
     let mut x = 0.0;
     for &(id, label) in PALETTE_BUTTONS {
-        let w = if id == PALETTE_HANDLE_ID {
-            HANDLE_W
-        } else {
-            BTN_W
-        };
+        let w = button_width(id, label);
         out.push(ToolbarButton {
             id,
             label,
@@ -177,4 +205,22 @@ pub fn resolve_palette(buttons: &[ToolbarButton], anchor: (f64, f64)) -> Vec<Too
             rect: (b.rect.0 + anchor.0, b.rect.1 + anchor.1, b.rect.2, b.rect.3),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_tool_labels_receive_wider_buttons() {
+        assert!(button_width("rect", "▭ Rectangle") > BTN_W);
+        assert!(button_width("rect", "▭ Rectangle") > button_width("blur", "▦ Blur"));
+    }
+
+    #[test]
+    fn palette_width_matches_laid_out_buttons() {
+        let buttons = layout_palette_buttons();
+        let last = buttons.last().unwrap();
+        assert_eq!(palette_width(), last.rect.0 + last.rect.2);
+    }
 }
