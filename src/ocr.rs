@@ -66,4 +66,10 @@ mod tests {
         assert!(!super::DETECTION_MODEL.is_empty());
         assert!(!super::RECOGNITION_MODEL.is_empty());
     }
+
+    #[test]
+    fn embedded_models_load_and_run_on_a_blank_image() {
+        super::recognize(image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 255, 255, 255])))
+            .expect("built-in OCR models load and run");
+    }
 }

@@ -464,12 +464,6 @@ pub struct AppState {
     pub hovered_control: Option<&'static str>,
     /// Persistent compact tool palette.
     pub palette_buttons: Vec<ToolbarButton>,
-    pub open_menu: Option<crate::toolbar::ToolbarMenu>,
-    pub drawing_buttons: Vec<ToolbarButton>,
-    pub effect_buttons: Vec<ToolbarButton>,
-    pub swatch_buttons: Vec<ToolbarButton>,
-    pub more_buttons: Vec<ToolbarButton>,
-    pub recording_options_buttons: Vec<ToolbarButton>,
     pub color_format: ColorFormat,
     pub color_format_buttons: Vec<ToolbarButton>,
     pub recording_buttons: Vec<ToolbarButton>,
@@ -553,12 +547,6 @@ impl AppState {
             current_color: crate::toolbar::ANNOTATION_COLORS[0],
             hovered_control: None,
             palette_buttons,
-            open_menu: None,
-            drawing_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Drawing),
-            effect_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Effects),
-            swatch_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Colors),
-            more_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::More),
-            recording_options_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Recording),
             color_format: ColorFormat::Hex,
             color_format_buttons,
             recording_buttons,
@@ -593,7 +581,6 @@ impl AppState {
         self.implicit_selection = false;
         self.refine_selection = false;
         self.pin_on_capture = true;
-        self.open_menu = None;
     }
 
     pub fn hovered_window(&self) -> Option<&crate::windows::WindowCandidate> {
@@ -672,36 +659,6 @@ impl AppState {
         } else {
             &self.palette_buttons
         }
-    }
-
-    pub fn submenu_buttons(&self) -> Option<&[ToolbarButton]> {
-        match (self.mode, self.open_menu?) {
-            (SessionMode::Recording, crate::toolbar::ToolbarMenu::Recording) => Some(&self.recording_options_buttons),
-            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Drawing) => Some(&self.drawing_buttons),
-            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Effects) => Some(&self.effect_buttons),
-            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Colors) => Some(&self.swatch_buttons),
-            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::More) => Some(&self.more_buttons),
-            _ => None,
-        }
-    }
-
-    /// Secondary controls appear BELOW the primary toolbar, which does not
-    /// move when a menu opens. Clamp the submenu to the current monitor.
-    pub fn submenu_anchor(&self) -> Option<(f64, f64)> {
-        let buttons = self.submenu_buttons()?;
-        let main = self.palette_anchor();
-        let main_width = crate::toolbar::buttons_width(self.current_palette());
-        let submenu_width = crate::toolbar::buttons_width(buttons);
-        let monitor = self.monitors.get(self.active_monitor.unwrap_or(0))?;
-        let left = monitor.x as f64 + 8.0;
-        let right = (monitor.x as f64 + monitor.logical_width() - submenu_width - 8.0).max(left);
-        let below = main.1 + 54.0;
-        let bottom = monitor.y as f64 + monitor.logical_height() - 8.0;
-        // Extra room keeps a tooltip beneath an upward-opening tray
-        // from overlapping the primary toolbar.
-        let above = (main.1 - 92.0).max(monitor.y as f64 + 8.0);
-        let y = if below + 48.0 > bottom { above } else { below };
-        Some(((main.0 + (main_width - submenu_width) * 0.5).clamp(left, right), y))
     }
 
     pub fn color_format_anchor(&self) -> (f64, f64) {
@@ -787,7 +744,6 @@ impl AppState {
             self.implicit_selection = false;
         }
         self.tool = tool;
-        self.open_menu = None;
         // Quick region capture still finishes immediately. Choosing an
         // annotation tool instead establishes a full-monitor working area,
         // so Enter can actually export the image being edited.
@@ -1232,39 +1188,6 @@ mod tests {
             RgbaImage::new(10, 10), super::SessionMode::Screenshot, false,
         );
         assert_eq!(state.output_mode, super::OutputMode::Clipboard);
-    }
-
-    #[test]
-    fn submenu_visibility_follows_mode_and_tool_changes() {
-        use crate::toolbar::ToolbarMenu;
-        let mut state = editor_state();
-        assert!(state.submenu_buttons().is_none());
-        state.open_menu = Some(ToolbarMenu::Drawing);
-        assert!(state.submenu_buttons().unwrap().iter().any(|b| b.id == "rect"));
-        state.set_tool(Tool::Arrow);
-        assert!(state.open_menu.is_none());
-        state.open_menu = Some(ToolbarMenu::Drawing);
-        state.mode = super::SessionMode::Recording;
-        assert!(state.submenu_buttons().is_none());
-        state.open_menu = Some(ToolbarMenu::Recording);
-        assert!(state.submenu_buttons().unwrap().iter().any(|b| b.id == "rec-codec"));
-    }
-
-    #[test]
-    fn submenu_tracks_toolbar_and_flips_above_at_bottom_edge() {
-        use crate::toolbar::ToolbarMenu;
-        let mut state = editor_state();
-        state.monitors[0].width = 1280;
-        state.monitors[0].height = 720;
-        state.open_menu = Some(ToolbarMenu::Drawing);
-        let main = state.palette_anchor();
-        let sub = state.submenu_anchor().unwrap();
-        assert!(sub.1 > main.1);
-        state.palette_offset.1 = 630.0;
-        let main = state.palette_anchor();
-        let sub = state.submenu_anchor().unwrap();
-        assert!(sub.1 < main.1);
-        assert!(sub.0 >= 8.0);
     }
 
     #[test]

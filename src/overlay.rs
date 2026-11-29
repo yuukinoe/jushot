@@ -354,12 +354,7 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                 toolbar::hit_test(&buttons, g.0, g.1)
             } else {
                 let buttons = toolbar::resolve_palette(st.current_palette(), st.palette_anchor());
-                toolbar::hit_test(&buttons, g.0, g.1).or_else(|| {
-                    let submenu = st.submenu_buttons()?;
-                    let anchor = st.submenu_anchor()?;
-                    let buttons = toolbar::resolve_palette(submenu, anchor);
-                    toolbar::hit_test(&buttons, g.0, g.1)
-                })
+                toolbar::hit_test(&buttons, g.0, g.1)
             };
             let hover_changed = st.hovered_control != new_hover;
             st.hovered_control = new_hover;
@@ -456,41 +451,21 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                     st.pending_text_buffer.clear();
                     drop(st);
                     handle_toolbar_action(id, &state);
+                    // Tools that used to live in submenus change shared
+                    // state, so repaint every monitor's copy of the bar.
+                    if let Ok(st) = state.try_borrow() {
+                        st.redraw_all();
+                    }
                 }
                 if let Some(area) = area.upgrade() {
                     area.queue_draw();
                 }
                 return;
             }
-            // Submenus are independent floating rows. Never interpret their
-            // clicks, padding or shadows as an annotation gesture.
-            if let (Some(items), Some(anchor)) = (st.submenu_buttons(), st.submenu_anchor()) {
-                let submenu = toolbar::resolve_palette(items, anchor);
-                if let Some(id) = toolbar::hit_test(&submenu, g.0, g.1) {
-                    st.pending_text_pos = None;
-                    st.pending_text_edit = None;
-                    st.pending_text_buffer.clear();
-                    drop(st);
-                    handle_toolbar_action(id, &state);
-                    // Tool selection updates the shared state, but it must
-                    // repaint all monitor surfaces to dismiss the submenu.
-                    state.borrow().redraw_all();
-                    return;
-                }
-                if toolbar::hit_test_chrome(&submenu, g.0, g.1) {
-                    return;
-                }
-            }
             // Padding and separators belong to the toolbar, not the canvas.
             if toolbar::hit_test_chrome(&palette, g.0, g.1) {
                 return;
             }
-            if st.open_menu.take().is_some() {
-                st.hovered_control = None;
-                st.redraw_all();
-                return;
-            }
-
             if st.tool == Tool::Selection && st.begin_selection_drag(g) {
                 st.redraw_all();
                 return;
@@ -672,31 +647,11 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
     if let Some(index) = toolbar::color_index(id) {
         let mut st = state.borrow_mut();
         st.set_annotation_color(toolbar::ANNOTATION_COLORS[index]);
-        st.open_menu = None;
-        st.redraw_all();
-        return;
-    }
-    // Only one secondary group can be expanded. It is intentionally not a
-    // full settings panel; a second click dismisses it immediately.
-    let requested_menu = match id {
-        "draw" => Some(toolbar::ToolbarMenu::Drawing),
-        "effects" => Some(toolbar::ToolbarMenu::Effects),
-        "color-menu" => Some(toolbar::ToolbarMenu::Colors),
-        "more" => Some(toolbar::ToolbarMenu::More),
-        "rec-settings" => Some(toolbar::ToolbarMenu::Recording),
-        _ => None,
-    };
-    if let Some(menu) = requested_menu {
-        let mut st = state.borrow_mut();
-        st.open_menu = if st.open_menu == Some(menu) {None} else {Some(menu)};
-        st.hovered_control = None;
         st.redraw_all();
         return;
     }
     if !matches!(id, "rec-fps" | "rec-codec" | "rec-encoder" | "rec-delay" | "rec-indicator") {
-        let mut st = state.borrow_mut();
-        st.open_menu = None;
-        st.hovered_control = None;
+        state.borrow_mut().hovered_control = None;
     }
     match id {
         "copy" => {
@@ -721,7 +676,6 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
             let mut st = state.borrow_mut();
             st.mode = SessionMode::Recording;
             st.tool = Tool::Selection;
-            st.open_menu = None;
             st.clear_annotations();
             st.hovered_control = None;
             st.redraw_all();
@@ -849,10 +803,6 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
         }
 
         if st.mode == SessionMode::Recording {
-            if key == gdk::Key::Escape && st.open_menu.take().is_some() {
-                st.redraw_all();
-                return glib::Propagation::Stop;
-            }
             match key {
                 gdk::Key::Escape => {
                     drop(st);
@@ -910,12 +860,8 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
 
         match key {
             gdk::Key::Escape => {
-                if st.open_menu.take().is_some() {
-                    st.redraw_all();
-                } else {
-                    drop(st);
-                    export::finalize(&state, export::Action::Cancel);
-                }
+                drop(st);
+                export::finalize(&state, export::Action::Cancel);
                 return glib::Propagation::Stop;
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -963,7 +909,6 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             gdk::Key::v => {
                 st.mode = SessionMode::Recording;
                 st.tool = Tool::Selection;
-                st.open_menu = None;
                 st.annotations.clear();
                 st.selected_annotation = None;
                 st.hovered_control = None;
@@ -1219,18 +1164,8 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 Tool::Stepper => "step",
             };
             let active_id = if st.mode == SessionMode::Recording { None } else if st.mode == SessionMode::Ocr { Some("ocr") } else if st.refine_selection && st.tool == Tool::Selection {Some("refine")} else { Some(active_tool) };
-            let main_active = match st.open_menu {
-                Some(toolbar::ToolbarMenu::Drawing | toolbar::ToolbarMenu::Effects) => Some("draw"),
-                Some(toolbar::ToolbarMenu::Colors) => Some("color-menu"),
-                Some(toolbar::ToolbarMenu::More) => Some("more"),
-                Some(toolbar::ToolbarMenu::Recording) => Some("rec-settings"),
-                None if st.mode == SessionMode::Recording => None,
-                None if matches!(st.tool, Tool::Selection | Tool::Edit) => active_id,
-                None => Some("draw"),
-            };
-            let main_hover = if st.open_menu.is_none() {st.hovered_control} else {None};
             toolbar::draw_toolbar(
-                cr, &palette, main_active, main_hover,
+                cr, &palette, active_id, st.hovered_control,
                 (st.mode != SessionMode::Recording).then_some(st.current_color),
                 (st.can_undo(), st.can_redo()),
                 to_local,
@@ -1261,16 +1196,6 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 cr.move_to(x + 12.0, y + 18.0);
                 let _ = cr.show_text(instruction);
                 let _ = cr.restore();
-            }
-            if let (Some(buttons), Some(anchor)) = (st.submenu_buttons(), st.submenu_anchor()) {
-                let submenu = toolbar::resolve_palette(buttons, anchor);
-                toolbar::draw_toolbar(
-                    cr, &submenu, active_id, st.hovered_control,
-                    (st.mode != SessionMode::Recording).then_some(st.current_color),
-                    (st.can_undo(), st.can_redo()),
-                    to_local,
-                    (st.mode == SessionMode::Recording).then_some(&st.recording_settings),
-                );
             }
         }
     }
