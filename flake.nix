@@ -94,11 +94,19 @@
           preBuild = ''
             mkdir -p ocr-models
             cp ${pkgs.fetchurl {
-              url = "https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten";
+              urls = [
+                "https://huggingface.co/lukesutor/ocrs/resolve/main/text-detection.rten"
+                "https://github.com/baras-app/ocr-models/raw/refs/heads/main/text-detection.rten"
+                "https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten"
+              ];
               hash = "sha256-8Vz7Vr0CxL9HiiA0OYZQSh8B4WZcKzoK1mNA8FSxtco=";
             }} ocr-models/text-detection.rten
             cp ${pkgs.fetchurl {
-              url = "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten";
+              urls = [
+                "https://huggingface.co/lukesutor/ocrs/resolve/main/text-recognition.rten"
+                "https://github.com/baras-app/ocr-models/raw/refs/heads/main/text-recognition.rten"
+                "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten"
+              ];
               hash = "sha256-5ISGbUzOQDF1vY0AsSj+sIq0LiCN4w5CzZiJ2PFzWm4=";
             }} ocr-models/text-recognition.rten
           '';
