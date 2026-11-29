@@ -177,7 +177,7 @@ mod tests {
     use super::*;
     #[test] fn bounds_preview_dimensions() {
         let img=RgbaImage::new(4400,2200);
-        let preview=img.resize(MAX_PREVIEW_DIM,MAX_PREVIEW_DIM,FilterType::Triangle);
+        let preview=image::DynamicImage::ImageRgba8(img).resize(MAX_PREVIEW_DIM,MAX_PREVIEW_DIM,FilterType::Triangle);
         assert_eq!(preview.width(),2400);
         assert_eq!(preview.height(),1200);
     }
