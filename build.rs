@@ -29,8 +29,11 @@ fn acquire(asset: &Asset, directory: &Path, out: &Path) -> io::Result<()> {
     // The fetch is only for building from source. No network needed to RUN Jushot.
     // Preseed ocr-models/ for offline and Nix/sandboxed builds.
     let mirrors = [
-        format!("https://ocrs-models.s3-accelerate.amazonaws.com/{}", asset.name),
+        // The original S3 bucket started returning 403 in late 2026; the Hugging Face
+        // copy is byte-identical (same SHA256), and every mirror is checksum-verified.
+        format!("https://huggingface.co/lukesutor/ocrs/resolve/main/{}", asset.name),
         format!("https://github.com/baras-app/ocr-models/raw/refs/heads/main/{}", asset.name),
+        format!("https://ocrs-models.s3-accelerate.amazonaws.com/{}", asset.name),
     ];
     let temporary = out.join(format!("{}.part",asset.name));
     for url in mirrors {
