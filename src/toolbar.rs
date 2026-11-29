@@ -25,19 +25,26 @@ pub const ANNOTATION_COLORS: [(f64, f64, f64); 6] = [
     (1.00, 1.00, 1.00), // white
 ];
 
-/// One task per control. Less frequent tools appear only when requested.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolbarMenu { Drawing, Effects, Colors, More, Recording }
-
+/// Every tool sits directly in the bar: there are no submenus to open.
 const PALETTE_BUTTONS: &[(&str, &str)] = &[
     (PALETTE_HANDLE_ID, "Move toolbar"),
     ("sel", "Drag to select; Shift+click selects a window (P)"),
     ("edit", "Select and edit annotations (E)"),
-    ("draw", "Drawing tools"),
-    ("color-menu", "Annotation color"),
+    ("rect", "Rectangle (R)"),
+    ("arrow", "Arrow (Z)"),
+    ("text", "Text (T)"),
+    ("step", "Numbered step (S)"),
+    ("blur", "Pixelate (U)"),
+    ("gaussian", "Gaussian blur (B)"),
+    ("redact", "Permanent redaction (G)"),
+    ("color-1", "Red (1)"), ("color-2", "Amber (2)"),
+    ("color-3", "Green (3)"), ("color-4", "Blue (4)"),
+    ("color-5", "Violet (5)"), ("color-6", "White (6)"),
+    ("refine", "Adjust crop (X)"),
+    ("ocr", "Copy text (O)"),
+    ("pin", "Pin crop or select a region to pin (Ctrl+P)"),
     ("video", "Screen recording (V)"),
-    // The CLI chooses default output; only optional alternative actions appear.
-    ("more", "Other capture actions"),
+    // The CLI chooses default output; the alternative action is inserted before Close.
     ("cancel", "Close (Esc)"),
 ];
 
@@ -45,44 +52,17 @@ const RECORDING_BUTTONS: &[(&str, &str)] = &[
     (PALETTE_HANDLE_ID, "Move toolbar"),
     ("photo", "Back to screenshot"),
     ("audio", "Audio source"),
-    ("rec-settings", "Recording settings"),
-    ("rec-start", "Start recording (Enter)"),
-    ("cancel", "Close (Esc)"),
-];
-
-const DRAWING_BUTTONS: &[(&str, &str)] = &[
-    ("rect", "Rectangle (R)"),
-    ("arrow", "Arrow (Z)"),
-    ("text", "Text (T)"),
-    ("step", "Numbered step (S)"),
-    ("effects", "Pixelation / Gaussian blur"),
-    ("redact", "Permanent redaction (G)"),
-];
-
-const EFFECT_BUTTONS: &[(&str, &str)] = &[
-    ("blur", "Pixelate (U)"),
-    ("gaussian", "Gaussian blur (B)"),
-];
-
-const COLOR_BUTTONS: &[(&str, &str)] = &[
-    ("color-1", "Red (1)"), ("color-2", "Amber (2)"),
-    ("color-3", "Green (3)"), ("color-4", "Blue (4)"),
-    ("color-5", "Violet (5)"), ("color-6", "White (6)"),
-];
-
-const MORE_BUTTONS: &[(&str, &str)] = &[
-    ("refine", "Adjust crop (X)"),
-    ("ocr", "Copy text (O)"),
-    ("pin", "Pin crop or select a region to pin (Ctrl+P)"),
-];
-
-const RECORDING_OPTIONS_BUTTONS: &[(&str, &str)] = &[
     ("rec-fps", "Frames per second (F)"),
     ("rec-codec", "Video codec (C)"),
     ("rec-encoder", "Encoder (G)"),
     ("rec-delay", "Countdown (D)"),
     ("rec-indicator", "On-screen indicator (I)"),
+    ("rec-start", "Start recording (Enter)"),
+    ("cancel", "Close (Esc)"),
 ];
+
+/// Groups separated by whitespace and a hairline divider.
+const GROUP_STARTS: &[&str] = &["rect", "color-1", "refine", "video", "save", "copy", "audio", "rec-start", "cancel"];
 
 const COLOR_FORMAT_BUTTONS: &[(&str, &str)] = &[
     ("hex", "HEX"),
@@ -96,7 +76,6 @@ fn button_width(id: &str) -> f64 {
         PALETTE_HANDLE_ID => HANDLE_BUTTON,
         "cancel" => ACTION_BUTTON,
         "rec-start" => 40.0,
-        "color-menu" => 30.0,
         "rec-fps" => 38.0,
         "audio" => 44.0,
         "rec-encoder" => 48.0,
@@ -114,7 +93,7 @@ fn layout_buttons(definitions: &[(&'static str, &'static str)]) -> Vec<ToolbarBu
     let mut x = 0.0;
     for &(id, label) in definitions {
         // Separation is whitespace, not another noisy button.
-        if matches!(id, "video" | "save" | "copy" | "more" | "cancel" | "rec-start") {
+        if GROUP_STARTS.contains(&id) {
             x += 10.0;
         }
         let width = button_width(id);
@@ -131,7 +110,7 @@ fn layout_buttons(definitions: &[(&'static str, &'static str)]) -> Vec<ToolbarBu
 pub fn layout_palette_buttons(output_mode: OutputMode) -> Vec<ToolbarButton> {
     let mut definitions = PALETTE_BUTTONS.to_vec();
     if let Some(id) = output_mode.override_action() {
-        let position = definitions.iter().position(|(id, _)| *id == "more").expect("main toolbar has More");
+        let position = definitions.iter().position(|(id, _)| *id == "cancel").expect("main toolbar has Close");
         let label = if id == "copy" { "Copy instead of saving" } else { "Save instead of copying" };
         definitions.insert(position, (id, label));
     }
@@ -140,17 +119,6 @@ pub fn layout_palette_buttons(output_mode: OutputMode) -> Vec<ToolbarButton> {
 
 pub fn layout_recording_buttons() -> Vec<ToolbarButton> {
     layout_buttons(RECORDING_BUTTONS)
-}
-
-pub fn layout_submenu_buttons(menu: ToolbarMenu) -> Vec<ToolbarButton> {
-    let definitions = match menu {
-        ToolbarMenu::Drawing => DRAWING_BUTTONS,
-        ToolbarMenu::Effects => EFFECT_BUTTONS,
-        ToolbarMenu::Colors => COLOR_BUTTONS,
-        ToolbarMenu::More => MORE_BUTTONS,
-        ToolbarMenu::Recording => RECORDING_OPTIONS_BUTTONS,
-    };
-    layout_buttons(definitions)
 }
 
 pub fn layout_color_format_buttons() -> Vec<ToolbarButton> {
@@ -238,7 +206,7 @@ pub fn draw_toolbar(
     let _ = cr.stroke();
 
     // Hairline dividers between tools, colors and the close action.
-    for boundary in ["video", "save", "copy", "more", "rec-start", "cancel"] {
+    for &boundary in GROUP_STARTS {
         if let Some(button) = buttons.iter().find(|b| b.id == boundary) {
             let (x, y) = local(button.rect.0 - 9.0, button.rect.1);
             cr.set_source_rgba(0.67, 0.71, 0.76, 0.19);
@@ -262,11 +230,6 @@ pub fn draw_toolbar(
         let hovered = enabled && hovered_id == Some(button.id);
         if button.id == PALETTE_HANDLE_ID {
             grip(cr, x + button.rect.2 / 2.0, y + HEIGHT / 2.0, hovered);
-            continue;
-        }
-        if button.id == "color-menu" {
-            draw_swatch(cr, x, y, button.rect.2, current_color.unwrap_or(ANNOTATION_COLORS[0]),
-                if active {current_color} else {None}, hovered);
             continue;
         }
         if let Some(index) = color_index(button.id) {
@@ -359,14 +322,11 @@ fn is_format(id: &str) -> bool {
 fn shortcut(id: &str) -> Option<&'static str> {
     match id {
         "sel" => Some("P"),
-        "draw" => Some("Choose tool"),
         "photo" => Some("Back"),
-        "rec-settings" => Some("Options"),
         "refine" => Some("X"),
         "edit" => Some("E"),
         "rect" => Some("R"),
         "arrow" => Some("Z"),
-        "effects" => Some("Choose effect"),
         "blur" => Some("U"),
         "gaussian" => Some("B"),
         "text" => Some("T"),
@@ -463,51 +423,12 @@ fn draw_icon(cr: &Context, id: &str) {
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
     match id {
-        "more" => {
-            for x in [-6.0, 0.0, 6.0] {
-                cr.arc(x, 0.0, 1.5, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
-            }
-        }
-        "effects" => {
-            for (x, y) in [(-8.0,-8.0), (0.0,-8.0), (-8.0,0.0), (0.0,0.0)] {
-                cr.rectangle(x,y,6.0,6.0);
-            }
-            let _ = cr.stroke();
-            cr.move_to(4.0, -2.0); cr.line_to(7.0, 1.0); cr.line_to(4.0, 4.0);
-            let _ = cr.stroke();
-        }
-        "draw" => {
-            // Clean pencil over a short baseline. Unlike the old abstract
-            // nib this reads as a drawing tool at 20x20 or on HiDPI.
-            cr.move_to(-7.5, 6.5);
-            cr.line_to(-5.2, 0.8);
-            cr.line_to(4.1, -8.0);
-            cr.line_to(7.8, -4.4);
-            cr.line_to(-1.5, 4.5);
-            cr.close_path();
-            let _ = cr.stroke();
-            cr.move_to(-5.2, 0.8);
-            cr.line_to(-1.5, 4.5);
-            cr.move_to(2.5, -6.5);
-            cr.line_to(6.0, -3.0);
-            cr.move_to(-8.0, 9.0);
-            cr.line_to(5.0, 9.0);
-            let _ = cr.stroke();
-        }
         "photo" => {
             // Back to capture, not an exit: chevron and a crop frame.
             cr.move_to(-7.5, 0.0); cr.line_to(-1.5, -6.0);
             cr.move_to(-7.5, 0.0); cr.line_to(-1.5, 6.0);
             cr.move_to(-6.0, 0.0); cr.line_to(7.0, 0.0);
             let _ = cr.stroke();
-        }
-        "rec-settings" => {
-            for (yy, dx) in [(-6.0,-2.0),(0.0,4.0),(6.0,-3.0)] {
-                cr.move_to(-8.0, yy); cr.line_to(8.0, yy); let _ = cr.stroke();
-                cr.arc(dx, yy, 2.4, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
-            }
         }
         "copy" => {
             rounded_rect(cr, -7.0,-4.0,11.0,12.0,1.6); let _ = cr.stroke();
@@ -655,9 +576,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_is_compact_and_hitboxes_do_not_overlap() {
+    fn palette_fits_common_screens_and_hitboxes_do_not_overlap() {
         let buttons = layout_palette_buttons(OutputMode::Both);
-        assert!(buttons_width(&buttons) < 420.0);
+        assert!(buttons_width(&buttons) < 900.0);
         for pair in buttons.windows(2) {
             assert!(pair[0].rect.0 + pair[0].rect.2 < pair[1].rect.0);
         }
@@ -684,21 +605,23 @@ mod tests {
     }
 
     #[test]
-    fn primary_palette_shows_actions_not_every_tool() {
+    fn every_tool_is_in_the_bar_without_submenus() {
         let base: Vec<_> = layout_palette_buttons(OutputMode::Both).iter().map(|b| b.id).collect();
-        assert_eq!(base, ["drag", "sel", "edit", "draw", "color-menu", "video", "more", "cancel"]);
-        assert!(!base.contains(&"redact"));
+        assert_eq!(base, [
+            "drag", "sel", "edit", "rect", "arrow", "text", "step", "blur", "gaussian", "redact",
+            "color-1", "color-2", "color-3", "color-4", "color-5", "color-6",
+            "refine", "ocr", "pin", "video", "cancel",
+        ]);
+        for menu_opener in ["draw", "effects", "color-menu", "more", "rec-settings"] {
+            assert!(!base.contains(&menu_opener));
+        }
         assert!(!base.contains(&"copy"));
         assert!(!base.contains(&"save"));
-        assert!(!base.contains(&"done"));
-        assert!(!base.contains(&"output-mode"));
-        assert!(!base.contains(&"undo"));
-        assert!(!base.contains(&"redo"));
-        assert!(!base.contains(&"rec-encoder"));
 
         let save_mode: Vec<_> = layout_palette_buttons(OutputMode::Save).iter().map(|b| b.id).collect();
         assert!(save_mode.contains(&"copy"));
         assert!(!save_mode.contains(&"save"));
+        assert_eq!(save_mode[save_mode.len() - 2..], ["copy", "cancel"]);
         let clipboard_mode: Vec<_> = layout_palette_buttons(OutputMode::Clipboard).iter().map(|b| b.id).collect();
         assert!(clipboard_mode.contains(&"save"));
         assert!(!clipboard_mode.contains(&"copy"));
@@ -711,30 +634,16 @@ mod tests {
     }
 
     #[test]
-    fn advanced_controls_remain_reachable_without_overlap() {
-        for menu in [ToolbarMenu::Drawing, ToolbarMenu::Effects, ToolbarMenu::Colors, ToolbarMenu::More, ToolbarMenu::Recording] {
-            let buttons = layout_submenu_buttons(menu);
-            assert!(!buttons.is_empty());
-            assert!(buttons_width(&buttons) < 330.0);
-            for pair in buttons.windows(2) {
-                assert!(pair[0].rect.0 + pair[0].rect.2 < pair[1].rect.0);
-            }
-        }
-        let tools = layout_submenu_buttons(ToolbarMenu::Drawing);
-        assert!(tools.iter().any(|button| button.id == "redact"));
-        assert!(tools.iter().any(|button| button.id == "effects"));
-        assert!(!tools.iter().any(|button| button.id == "gaussian"));
-        assert!(layout_submenu_buttons(ToolbarMenu::Effects).iter().any(|b| b.id == "gaussian"));
-        let actions = layout_submenu_buttons(ToolbarMenu::More);
-        let recording = layout_submenu_buttons(ToolbarMenu::Recording);
-        assert!(recording.iter().any(|button| button.id == "rec-encoder"));
-    }
-
-    #[test]
     fn recording_controls_are_separate_from_annotation_controls() {
         let buttons = layout_recording_buttons();
-        assert_eq!(buttons.iter().map(|b| b.id).collect::<Vec<_>>(), ["drag", "photo", "audio", "rec-settings", "rec-start", "cancel"]);
-        assert!(buttons_width(&buttons) < 250.0);
+        assert_eq!(buttons.iter().map(|b| b.id).collect::<Vec<_>>(), [
+            "drag", "photo", "audio", "rec-fps", "rec-codec", "rec-encoder", "rec-delay",
+            "rec-indicator", "rec-start", "cancel",
+        ]);
+        assert!(buttons_width(&buttons) < 500.0);
+        for pair in buttons.windows(2) {
+            assert!(pair[0].rect.0 + pair[0].rect.2 < pair[1].rect.0);
+        }
     }
 
     #[test]
