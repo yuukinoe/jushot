@@ -1,13 +1,9 @@
 use crate::capture::monitor_pixel_rect;
-use crate::state::{Annotation, AppState, Monitor};
+use crate::state::{Annotation, AppState, Monitor, OutputMode};
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use image::{Rgba, RgbaImage};
-use imageproc::drawing::{
-    draw_filled_circle_mut, draw_filled_rect_mut, draw_hollow_rect_mut, draw_line_segment_mut,
-};
-use imageproc::rect::Rect;
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::process::{Command, Stdio};
@@ -15,9 +11,11 @@ use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Use the output policy from the CLI.
+    Default,
+    /// Explicit one-shot override, independent of the CLI mode.
     Save,
     Copy,
-    Both,
     Cancel,
 }
 
@@ -41,12 +39,16 @@ pub fn crop_monitor_texture_data(
     let cw = (pw as u32).min(full.width().saturating_sub(cx)).max(1);
     let ch = (ph as u32).min(full.height().saturating_sub(cy)).max(1);
 
-    let sub = image::imageops::crop_imm(full, cx, cy, cw, ch).to_image();
-    MonitorTextureData {
-        width: cw,
-        height: ch,
-        pixels: sub.into_raw(),
+    // The GTK MemoryTexture needs tightly packed RGBA. Copy full rows from
+    // the merged canvas instead of constructing an intermediate ImageBuffer.
+    let stride = full.width() as usize * 4;
+    let row_bytes = cw as usize * 4;
+    let mut pixels = vec![0u8; row_bytes * ch as usize];
+    for (row, target) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+        let start = (cy as usize + row) * stride + cx as usize * 4;
+        target.copy_from_slice(&full.as_raw()[start..start + row_bytes]);
     }
+    MonitorTextureData { width: cw, height: ch, pixels }
 }
 
 pub fn texture_from_monitor_data(data: MonitorTextureData) -> gdk::Texture {
@@ -70,60 +72,59 @@ pub fn finalize(state: &Rc<RefCell<AppState>>, action: Action) {
     }
 
     let st = state.borrow();
-    let Some(sel) = st.selection else {
+    let Some(cropped) = render_selection(&st) else {
         drop(st);
         crate::finish_session(state);
         return;
     };
 
-    let scale = st.pixel_scale;
-
-    let full_w = st.full_image.width() as i64;
-    let full_h = st.full_image.height() as i64;
-
-    let px = (sel.0 * scale - st.pixel_origin.0).round() as i64;
-    let py = (sel.1 * scale - st.pixel_origin.1).round() as i64;
-    let pw = ((sel.2 * scale).round() as i64).max(1);
-    let ph = ((sel.3 * scale).round() as i64).max(1);
-
-    let cx = px.clamp(0, full_w - 1) as u32;
-    let cy = py.clamp(0, full_h - 1) as u32;
-    let cw = (pw as u32).min((full_w - cx as i64).max(1) as u32);
-    let ch = (ph as u32).min((full_h - cy as i64).max(1) as u32);
-
-    let mut cropped = image::imageops::crop_imm(&st.full_image, cx, cy, cw, ch).to_image();
-
-    bake_annotations_cairo(
-        &mut cropped,
-        &st.annotations,
-        scale,
-        st.pixel_origin,
-        cx,
-        cy,
-    );
-
-    let action = effective_action(action, st.save_enabled);
+    if let Some(program) = st.open_with.as_deref() {
+        open_in_program(&cropped, program);
+        drop(st);
+        crate::finish_session(state);
+        return;
+    }
 
     match action {
         Action::Save => save_file(&cropped),
         Action::Copy => copy_clipboard(&cropped),
-        Action::Both => {
-            save_file(&cropped);
-            copy_clipboard(&cropped);
-        }
-        Action::Cancel => {}
+        Action::Default => match st.output_mode {
+            OutputMode::Save => save_file(&cropped),
+            OutputMode::Clipboard => copy_clipboard(&cropped),
+            OutputMode::Both => {
+                save_file(&cropped);
+                copy_clipboard(&cropped);
+            }
+        },
+        Action::Cancel => unreachable!("cancellation handled above"),
     }
 
     drop(st);
     crate::finish_session(state);
 }
 
-fn effective_action(action: Action, save_enabled: bool) -> Action {
-    if !save_enabled && matches!(action, Action::Save | Action::Both) {
-        Action::Copy
-    } else {
-        action
-    }
+/// Render the exact selection that will be exported, including opaque
+/// redactions applied last. Also used by OCR to avoid exposing concealed text.
+pub(crate) fn render_selection(st: &AppState) -> Option<RgbaImage> {
+    let sel = st.selection?;
+    if st.full_image.width() == 0 || st.full_image.height() == 0 { return None; }
+    let scale = st.pixel_scale;
+    let full_w = st.full_image.width() as i64;
+    let full_h = st.full_image.height() as i64;
+    let px = (sel.0 * scale - st.pixel_origin.0).round() as i64;
+    let py = (sel.1 * scale - st.pixel_origin.1).round() as i64;
+    let pw = ((sel.2 * scale).round() as i64).max(1);
+    let ph = ((sel.3 * scale).round() as i64).max(1);
+    let cx = px.clamp(0, full_w - 1) as u32;
+    let cy = py.clamp(0, full_h - 1) as u32;
+    let cw = (pw as u32).min((full_w - cx as i64).max(1) as u32);
+    let ch = (ph as u32).min((full_h - cy as i64).max(1) as u32);
+    let mut cropped = image::imageops::crop_imm(&st.full_image, cx, cy, cw, ch).to_image();
+    bake_annotations_cairo(
+        &mut cropped, &st.full_image, &st.annotations,
+        scale, st.pixel_origin, cx, cy,
+    );
+    Some(cropped)
 }
 
 pub fn finalize_color_pick(state: &Rc<RefCell<AppState>>, point: (f64, f64)) {
@@ -137,28 +138,34 @@ pub fn finalize_color_pick(state: &Rc<RefCell<AppState>>, point: (f64, f64)) {
     crate::finish_session(state);
 }
 
-fn global_to_crop(g: (f64, f64), scale: f64, origin: (f64, f64), cx: u32, cy: u32) -> (i32, i32) {
-    let x = (g.0 * scale - origin.0).round() as i64 - cx as i64;
-    let y = (g.1 * scale - origin.1).round() as i64 - cy as i64;
-    (x as i32, y as i32)
-}
-
-fn bake_annotations_cairo(
+pub(crate) fn bake_annotations_cairo(
     img: &mut RgbaImage,
+    full_image: &RgbaImage,
     annotations: &[Annotation],
     scale: f64,
     origin: (f64, f64),
     cx: u32,
     cy: u32,
 ) {
-    // Pixelation modifies the captured pixels. Draw it before the vector
-    // annotations so it cannot rasterize text or arrow edges placed on top.
+    // Image effects run before vector annotations. Redaction is deliberately
+    // performed LAST, after Cairo rendering, so neither Gaussian smoothing
+    // nor overlapping annotations can restore or mask source information.
     for ann in annotations {
-        if let Annotation::Blur { rect } = ann {
-            let (x, y) = global_to_crop((rect.0, rect.1), scale, origin, cx, cy);
-            let w = ((rect.2 * scale).round() as i32).max(1);
-            let h = ((rect.3 * scale).round() as i32).max(1);
-            pixelate_region(img, x, y, w, h, 14);
+        if let Some((rect, kind)) = crate::effects::effect_spec(ann) {
+            if kind == crate::effects::Kind::Redact { continue; }
+            let region = crate::effects::global_pixel_rect(rect, scale, origin);
+            if let Some((px,py,patch)) = crate::effects::preview_patch(full_image, region, kind) {
+                // Same patch and same layering as the live Cairo preview.
+                for ty in 0..patch.height() {
+                    for tx in 0..patch.width() {
+                        let dest_x = px as i64 + tx as i64 - cx as i64;
+                        let dest_y = py as i64 + ty as i64 - cy as i64;
+                        if dest_x >= 0 && dest_y >= 0 && dest_x < img.width() as i64 && dest_y < img.height() as i64 {
+                            img.put_pixel(dest_x as u32,dest_y as u32,*patch.get_pixel(tx,ty));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -209,7 +216,7 @@ fn bake_annotations_cairo(
     let crop_global_y = (origin.1 + cy as f64) / scale;
     let to_local = |x: f64, y: f64| (x - crop_global_x, y - crop_global_y);
     for ann in annotations {
-        if !matches!(ann, Annotation::Blur { .. }) {
+        if crate::effects::effect_spec(ann).is_none() {
             crate::overlay::draw_annotation(&cr, ann, &to_local);
         }
     }
@@ -249,218 +256,16 @@ fn bake_annotations_cairo(
             }
         }
     };
-}
 
-fn to_rgba8(c: (f64, f64, f64)) -> Rgba<u8> {
-    Rgba([
-        (c.0 * 255.0) as u8,
-        (c.1 * 255.0) as u8,
-        (c.2 * 255.0) as u8,
-        255,
-    ])
-}
-
-fn bake_annotation(
-    img: &mut RgbaImage,
-    ann: &Annotation,
-    scale: f64,
-    origin: (f64, f64),
-    cx: u32,
-    cy: u32,
-) {
-    match ann {
-        Annotation::Rectangle { rect, color } => {
-            let (x, y) = global_to_crop((rect.0, rect.1), scale, origin, cx, cy);
-            let w = ((rect.2 * scale).round() as i32).max(1);
-            let h = ((rect.3 * scale).round() as i32).max(1);
-            let r = Rect::at(x, y).of_size(w as u32, h as u32);
-            draw_hollow_rect_mut(img, r, to_rgba8(*color));
-        }
-        Annotation::Arrow { from, to, color } => {
-            let (fx, fy) = global_to_crop(*from, scale, origin, cx, cy);
-            let (tx, ty) = global_to_crop(*to, scale, origin, cx, cy);
-            let col = to_rgba8(*color);
-            draw_line_segment_mut(img, (fx as f32, fy as f32), (tx as f32, ty as f32), col);
-            let angle = ((ty - fy) as f32).atan2((tx - fx) as f32);
-            let head = 16.0_f32;
-            for sign in [-1.0_f32, 1.0] {
-                let a = angle + std::f32::consts::PI + sign * 0.5;
-                draw_line_segment_mut(
-                    img,
-                    (tx as f32, ty as f32),
-                    (tx as f32 + head * a.cos(), ty as f32 + head * a.sin()),
-                    col,
-                );
-            }
-        }
-        Annotation::Blur { rect } => {
-            let (x, y) = global_to_crop((rect.0, rect.1), scale, origin, cx, cy);
-            let w = ((rect.2 * scale).round() as i32).max(1);
-            let h = ((rect.3 * scale).round() as i32).max(1);
-            pixelate_region(img, x, y, w, h, 14);
-        }
-        Annotation::Text { pos, text, color } => {
-            draw_text_best_effort(img, *pos, text, *color, scale, origin, cx, cy);
-        }
-        Annotation::Step { pos, number, color } => {
-            draw_step(img, *pos, *number, *color, scale, origin, cx, cy)
+    // Security invariant: black out redacted pixels as the final export step.
+    // The original full capture never gets saved by the OCR/redaction path.
+    for ann in annotations {
+        if let Annotation::Redact { rect } = ann {
+            let region = crate::effects::global_pixel_rect(*rect, scale, origin);
+            let local = (region.0 - cx as i32, region.1 - cy as i32, region.2, region.3);
+            crate::effects::apply(img, local, crate::effects::Kind::Redact);
         }
     }
-}
-
-fn draw_step(
-    img: &mut RgbaImage,
-    pos: (f64, f64),
-    number: usize,
-    color: (f64, f64, f64),
-    scale: f64,
-    origin: (f64, f64),
-    cx: u32,
-    cy: u32,
-) {
-    let (x, y) = global_to_crop(pos, scale, origin, cx, cy);
-    let radius = (18.0 * scale).round().max(1.0) as i32;
-    let outline = (2.0 * scale).round().max(1.0) as i32;
-    draw_filled_circle_mut(img, (x, y), radius + outline, Rgba([255; 4]));
-    draw_filled_circle_mut(img, (x, y), radius, to_rgba8(color));
-
-    let label = number.to_string();
-    let columns = label.len() as i32 * 6 - 1;
-    let unit = ((radius * 3 / 2) / columns.max(1)).max(1);
-    let glyph_width = columns * unit;
-    let glyph_height = 7 * unit;
-    let left = x - glyph_width / 2;
-    let top = y - glyph_height / 2;
-    for (digit_index, digit) in label.bytes().enumerate() {
-        let pattern = digit_pattern(digit);
-        for row in 0..7 {
-            for col in 0..5 {
-                if pattern[row] & (1 << (4 - col)) != 0 {
-                    draw_filled_rect_mut(
-                        img,
-                        Rect::at(
-                            left + (digit_index as i32 * 6 + col as i32) * unit,
-                            top + row as i32 * unit,
-                        )
-                        .of_size(unit as u32, unit as u32),
-                        Rgba([255; 4]),
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn digit_pattern(digit: u8) -> [u8; 7] {
-    match digit {
-        b'0' => [
-            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-        ],
-        b'1' => [
-            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        b'2' => [
-            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
-        ],
-        b'3' => [
-            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
-        ],
-        b'4' => [
-            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-        ],
-        b'5' => [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110,
-        ],
-        b'6' => [
-            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-        ],
-        b'7' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-        ],
-        b'8' => [
-            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-        ],
-        b'9' => [
-            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
-        ],
-        _ => [0; 7],
-    }
-}
-
-/// Simple box-average pixelation, applied directly onto the final buffer.
-fn pixelate_region(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, block: i32) {
-    let (iw, ih) = (img.width() as i32, img.height() as i32);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(iw);
-    let y1 = (y + h).min(ih);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-
-    let mut by = y0;
-    while by < y1 {
-        let mut bx = x0;
-        let bh = block.min(y1 - by);
-        while bx < x1 {
-            let bw = block.min(x1 - bx);
-            let mut sum = [0u64; 4];
-            let mut n = 0u64;
-            for yy in by..by + bh {
-                for xx in bx..bx + bw {
-                    let p = img.get_pixel(xx as u32, yy as u32).0;
-                    for c in 0..4 {
-                        sum[c] += p[c] as u64;
-                    }
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                let avg = Rgba([
-                    (sum[0] / n) as u8,
-                    (sum[1] / n) as u8,
-                    (sum[2] / n) as u8,
-                    255,
-                ]);
-                let r = Rect::at(bx, by).of_size(bw as u32, bh as u32);
-                draw_filled_rect_mut(img, r, avg);
-            }
-            bx += block;
-        }
-        by += block;
-    }
-}
-
-fn draw_text_best_effort(
-    img: &mut RgbaImage,
-    pos: (f64, f64),
-    text: &str,
-    color: (f64, f64, f64),
-    scale: f64,
-    origin: (f64, f64),
-    cx: u32,
-    cy: u32,
-) {
-    use ab_glyph::{FontRef, PxScale};
-    use imageproc::drawing::draw_text_mut;
-
-    const FONT_CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-    ];
-
-    let Some(font_bytes) = FONT_CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else {
-        eprintln!("warning: no DejaVu Sans Bold font found, skipping text annotation '{text}'");
-        return;
-    };
-    let Ok(font) = FontRef::try_from_slice(&font_bytes) else {
-        return;
-    };
-
-    let (x, y) = global_to_crop(pos, scale, origin, cx, cy);
-    let px_scale = PxScale::from((24.0 * scale) as f32);
-    draw_text_mut(img, to_rgba8(color), x, y, px_scale, &font, text);
 }
 
 fn screenshot_path() -> std::path::PathBuf {
@@ -468,70 +273,194 @@ fn screenshot_path() -> std::path::PathBuf {
     let dir = std::path::Path::new(&home).join("Pictures/Screenshots");
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-    dir.join(format!("{ts}.png"))
+    let base = dir.join(format!("Jushot_{ts}.png"));
+    if !base.exists() { return base; }
+    for n in 1..1000 {
+        let candidate = dir.join(format!("Jushot_{ts}-{n}.png"));
+        if !candidate.exists() { return candidate; }
+    }
+    dir.join(format!("Jushot_{ts}-{}.png", std::process::id()))
+}
+
+fn write_file(img: &RgbaImage) -> std::io::Result<std::path::PathBuf> {
+    // Encode to a private temp file in the destination directory. Never leave
+    // a partial PNG in capture history or overwrite a concurrent screenshot.
+    let path = screenshot_path();
+    (|| -> std::io::Result<std::path::PathBuf> {
+        let folder = path.parent().expect("screenshot path includes folder");
+        std::fs::create_dir_all(folder)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".jushot-save-").suffix(".png").tempfile_in(folder)?;
+        img.save_with_format(temp.path(), image::ImageFormat::Png)
+            .map_err(std::io::Error::other)?;
+        temp.as_file().sync_all()?;
+        let mut temp = temp;
+        for _ in 0..1000 {
+            let candidate = screenshot_path();
+            match temp.persist_noclobber(&candidate) {
+                Ok(_) => return Ok(candidate),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temp = error.file;
+                }
+                Err(error) => return Err(error.error),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+            "no available screenshot filename"))
+    })()
 }
 
 fn save_file(img: &RgbaImage) {
-    let path = screenshot_path();
-    if let Err(e) = img.save(&path) {
-        eprintln!("failed to save screenshot to {path:?}: {e}");
-    } else {
-        eprintln!("saved: {}", path.display());
-        notify(&format!("Saved: {}", path.display()));
+    match write_file(img) {
+        Ok(path) => {
+            eprintln!("saved: {}", path.display());
+            notify(&format!("Saved: {}", path.display()));
+        }
+        Err(error) => {
+            eprintln!("jushot: could not save screenshot: {error}");
+            notify("Screenshot could not be saved; check disk permissions or free space");
+        },
     }
 }
 
-fn copy_clipboard(img: &RgbaImage) {
-    let mut buf = Cursor::new(Vec::new());
-    if let Err(e) =
-        image::DynamicImage::ImageRgba8(img.clone()).write_to(&mut buf, image::ImageFormat::Png)
-    {
-        eprintln!("failed to encode PNG for clipboard: {e}");
-        return;
-    }
-
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(Stdio::piped())
-        .spawn()
-    else {
-        eprintln!("failed to spawn wl-copy -- is wl-clipboard installed?");
-        return;
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = stdin.write_all(&buf.into_inner());
-    }
-    // wl-copy forks and detaches internally to keep serving the clipboard,
-    // so we don't need to wait() on it here.
-    notify("Copied to clipboard");
-}
-
-fn copy_text(text: &str) {
-    let Ok(mut child) = Command::new("wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
-        .stdin(Stdio::piped())
-        .spawn()
-    else {
-        eprintln!("failed to spawn wl-copy -- is wl-clipboard installed?");
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        if let Err(error) = stdin.write_all(text.as_bytes()) {
-            eprintln!("failed to copy color to clipboard: {error}");
+/// Save a PNG before starting an image program; never use a shell or split
+/// user input into shell arguments. The caller passes one executable name/path.
+/// A failed viewer launch leaves the saved screenshot available for recovery.
+fn open_in_program(img: &RgbaImage, program: &str) {
+    match write_file(img) {
+        Ok(path) => {
+            eprintln!("saved: {}", path.display());
+            match Command::new(program)
+                .arg(&path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    // Don't accumulate zombies in the long-running resident.
+                    std::thread::spawn(move || { let _ = child.wait(); });
+                    notify(&format!("Opened with {program}: {}", path.display()));
+                }
+                Err(error) => {
+                    eprintln!("jushot: cannot open {} with {}: {error}", path.display(), program);
+                    notify(&format!("Screenshot saved, but could not start {program}"));
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("jushot: cannot save screenshot for image viewer: {error}");
+            notify("Could not save screenshot for image viewer");
         }
     }
 }
 
-fn notify(msg: &str) {
-    let _ = Command::new("notify-send").args(["jushot", msg]).spawn();
+/// Export the already-composited Wayland image for every connected monitor,
+/// without creating fullscreen overlays that could be captured accidentally.
+pub fn export_all_monitors(img: &RgbaImage, mode: OutputMode, open_with: Option<&str>) {
+    if let Some(program) = open_with {
+        open_in_program(img, program);
+        return;
+    }
+    match mode {
+        OutputMode::Save => save_file(img),
+        OutputMode::Clipboard => copy_clipboard(img),
+        OutputMode::Both => {
+            save_file(img);
+            copy_clipboard(img);
+        }
+    }
+}
+
+/// Reap wl-copy's short-lived launcher. The clipboard-owning child remains
+/// detached by wl-copy itself, so the resident Jushot does not collect zombies.
+fn send_clipboard(data: &[u8], mime: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(data),
+        None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
+            "wl-copy did not accept standard input")),
+    };
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("wl-copy exited with {status}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_clipboard(img: &RgbaImage) {
+    // PNG encoding is expensive for large screenshots. Keep the GTK overlay
+    // responsive while handing the clipboard to wl-copy.
+    let image = img.clone();
+    std::thread::spawn(move || {
+        let mut buf = Cursor::new(Vec::new());
+        let result = image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut buf, image::ImageFormat::Png);
+        match result {
+            Ok(()) => match send_clipboard(&buf.into_inner(), "image/png") {
+                Ok(()) => notify("Copied to clipboard"),
+                Err(error) => {
+                    eprintln!("jushot: image clipboard failed: {error}");
+                    notify("Image clipboard failed; check wl-clipboard");
+                },
+            },
+            Err(error) => eprintln!("jushot: clipboard PNG encoding failed: {error}"),
+        }
+    });
+}
+
+pub(crate) fn copy_text(text: &str) {
+    // OCR and color-picker text use the persistent resident GTK clipboard,
+    // without spawning wl-copy or any other external command.
+    if let Some(display) = gtk::gdk::Display::default() {
+        display.clipboard().set_text(text);
+        notify("Text copied to clipboard");
+    } else {
+        eprintln!("jushot: no display for text clipboard");
+    }
+}
+
+pub(crate) fn notify(msg: &str) {
+    let message = msg.to_owned();
+    std::thread::spawn(move || {
+        // Wait for the short-lived notification helper; Child::drop does not
+        // wait and leaves zombies in the long-lived resident process.
+        let _ = Command::new("notify-send")
+            .args(["jushot", &message])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status();
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_stays_opaque_over_blur_and_overlapping_text() {
+        let mut img = RgbaImage::from_fn(30,30,|x,y| Rgba([x as u8,y as u8,177,255]));
+        let annotations = vec![
+            Annotation::Redact { rect: (8.0, 8.0, 12.0, 12.0) },
+            Annotation::Gaussian { rect: (3.0, 3.0, 25.0, 25.0) },
+            Annotation::Text { pos: (8.0, 8.0), text: "SECRET".into(), color: (1.0,1.0,1.0) },
+        ];
+        let original = img.clone();
+        bake_annotations_cairo(&mut img, &original, &annotations, 1.0, (0.0,0.0), 0, 0);
+        for y in 8..20 {for x in 8..20 {
+            assert_eq!(img.get_pixel(x,y).0, [0,0,0,255]);
+        }}
+    }
 
     #[test]
     fn cairo_export_preserves_pixels_and_renders_preview_annotations() {
@@ -555,7 +484,8 @@ mod tests {
             },
         ];
 
-        bake_annotations_cairo(&mut image, &annotations, 1.0, (0.0, 0.0), 0, 0);
+        let original = image.clone();
+        bake_annotations_cairo(&mut image, &original, &annotations, 1.0, (0.0, 0.0), 0, 0);
 
         assert_eq!(*image.get_pixel(159, 99), background);
         let red_pixels = image
@@ -571,10 +501,14 @@ mod tests {
     }
 
     #[test]
-    fn no_save_turns_file_actions_into_clipboard_only() {
-        assert_eq!(effective_action(Action::Both, false), Action::Copy);
-        assert_eq!(effective_action(Action::Save, false), Action::Copy);
-        assert_eq!(effective_action(Action::Both, true), Action::Both);
-        assert_eq!(effective_action(Action::Copy, false), Action::Copy);
+    fn output_modes_have_distinct_and_complete_destinations() {
+        use OutputMode::*;
+        assert_ne!(Save, Clipboard);
+        assert_ne!(Clipboard, Both);
+        assert_ne!(Both, Save);
+        assert_eq!(Save.override_action(), Some("copy"));
+        assert_eq!(Clipboard.override_action(), Some("save"));
+        assert_eq!(Both.override_action(), None);
     }
+
 }

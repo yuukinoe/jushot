@@ -10,15 +10,6 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const PALETTE: [(f64, f64, f64); 6] = [
-    (0.0, 1.0, 1.0),       // cyan
-    (0.647, 0.165, 0.165), // brown
-    (0.863, 0.078, 0.235), // crimson
-    (1.0, 0.078, 0.576),   // pink
-    (1.0, 0.843, 0.0),     // gold
-    (0.0, 0.502, 0.0),     // green
-];
-
 const CLICK_THRESHOLD: f64 = 6.0;
 const FONT_FAMILY: &str = "DejaVu Sans";
 
@@ -26,6 +17,76 @@ thread_local! {
     static SESSION_WINDOWS: RefCell<Vec<ApplicationWindow>> = const { RefCell::new(Vec::new()) };
     static SESSION_KEYS: RefCell<Vec<(ApplicationWindow, gtk::EventControllerKey)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// Lazily rebuilt only when effect annotations change; reused across monitors.
+/// Cairo surfaces are kept in the GTK main thread.
+#[derive(Default)]
+pub struct EffectCache {
+    keys: Vec<Annotation>,
+    tiles: Vec<EffectTile>,
+}
+
+struct EffectTile {
+    image: gtk::cairo::ImageSurface,
+    x: f64,
+    y: f64,
+}
+
+fn make_effect_tile(st: &AppState, annotation: &Annotation) -> Option<EffectTile> {
+    let (rect, kind) = crate::effects::effect_spec(annotation)?;
+    let pixels = crate::effects::global_pixel_rect(rect, st.pixel_scale, st.pixel_origin);
+    let (px, py, patch) = crate::effects::preview_patch(&st.full_image, pixels, kind)?;
+    let mut surface = gtk::cairo::ImageSurface::create(
+        gtk::cairo::Format::ARgb32, patch.width() as i32, patch.height() as i32,
+    ).ok()?;
+    let stride = surface.stride() as usize;
+    {
+        let mut data = surface.data().ok()?;
+        for (n, rgba) in patch.pixels().enumerate() {
+            let x = n % patch.width() as usize;
+            let y = n / patch.width() as usize;
+            let offset = y*stride+x*4;
+            let [r,g,b,a] = rgba.0;
+            let premult = |v:u8| ((v as u16*a as u16+127)/255) as u8;
+            #[cfg(target_endian = "little")]
+            data[offset..offset+4].copy_from_slice(&[premult(b),premult(g),premult(r),a]);
+            #[cfg(target_endian = "big")]
+            data[offset..offset+4].copy_from_slice(&[a,premult(r),premult(g),premult(b)]);
+        }
+    }
+    surface.mark_dirty();
+    Some(EffectTile {
+        image: surface,
+        x: (px as f64 + st.pixel_origin.0)/st.pixel_scale,
+        y: (py as f64 + st.pixel_origin.1)/st.pixel_scale,
+    })
+}
+
+fn draw_effects(cr: &Context, st: &AppState, mon: &crate::state::Monitor, selection: Option<crate::state::GlobalRect>) {
+    let mut keys:Vec<_> = st.annotations.iter().filter(|a| crate::effects::effect_spec(a).is_some()).cloned().collect();
+    // Opaque redactions are always on top of lossy image filters.
+    keys.sort_by_key(|ann| matches!(ann, Annotation::Redact { .. }));
+    let mut cache = st.effect_cache.borrow_mut();
+    if cache.keys != keys {
+        cache.tiles = keys.iter().filter_map(|a|make_effect_tile(st,a)).collect();
+        cache.keys = keys;
+    }
+    let _ = cr.save();
+    if let Some((x,y,w,h)) = selection {
+        cr.rectangle(x - mon.x as f64,y - mon.y as f64,w,h);
+        cr.clip();
+    }
+    for tile in &cache.tiles {
+        let _ = cr.save();
+        cr.translate(tile.x - mon.x as f64,tile.y - mon.y as f64);
+        cr.scale(1.0/st.pixel_scale,1.0/st.pixel_scale);
+        if cr.set_source_surface(&tile.image, 0.0, 0.0).is_ok() {
+            let _ = cr.paint();
+        }
+        let _ = cr.restore();
+    }
+    let _ = cr.restore();
 }
 
 fn create_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
@@ -39,7 +100,7 @@ fn create_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
         .collect()
 }
 
-fn bind_window_to_monitor(window: &ApplicationWindow, connector: &str) {
+pub(crate) fn bind_window_to_monitor(window: &ApplicationWindow, connector: &str) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
         for i in 0..monitors.n_items() {
@@ -129,8 +190,9 @@ fn initialize_pointer_focus(state: Rc<RefCell<AppState>>, windows: &[Application
                     };
                     if window.surface().as_ref() == Some(&pointer_surface) {
                         let mut st = state.borrow_mut();
-                        st.last_global_pos = to_global(&st, *mon_idx, x, y);
-                        st.active_monitor = Some(*mon_idx);
+                        let point = to_global(&st, *mon_idx, x, y);
+                        st.last_global_pos = point;
+                        st.track_pointer_monitor(point);
                         if let Some(area) = st.redraw_areas.get(*mon_idx) {
                             area.grab_focus();
                         }
@@ -181,7 +243,7 @@ fn build_window(
 
     let picture = Picture::for_paintable(&texture);
     picture.set_can_shrink(false);
-    picture.set_keep_aspect_ratio(false);
+    picture.set_content_fit(gtk::ContentFit::Fill);
     picture.set_hexpand(true);
     picture.set_vexpand(true);
 
@@ -250,14 +312,21 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     {
         let state = state.clone();
         let area = area.downgrade();
-        motion.connect_motion(move |_c, x, y| {
+        motion.connect_motion(move |controller, x, y| {
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
             st.last_global_pos = g;
+            let monitor_changed = st.track_pointer_monitor(g);
+            let shift_pressed = controller.current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK);
+            let modifier_changed = st.window_snap_modifier != shift_pressed;
+            st.window_snap_modifier = shift_pressed;
 
-            let redraw_all = st.annotation_drag.is_some() || st.dragging_palette || st.pointer_down;
+            let redraw_all = monitor_changed || modifier_changed || st.annotation_drag.is_some() || st.selection_drag.is_some() || st.dragging_palette || st.pointer_down;
             if st.annotation_drag.is_some() {
                 st.update_annotation_drag(g);
+            } else if st.selection_drag.is_some() {
+                st.update_selection_drag(g);
             } else if st.dragging_palette {
                 if let Some(anchor_pt) = st.palette_drag_anchor {
                     let dx = g.0 - anchor_pt.0;
@@ -270,14 +339,33 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
             } else if st.pointer_down {
                 if let Some(start) = st.drag_start {
                     if st.tool == Tool::Selection {
+                        st.implicit_selection = false;
                         st.selection = Some(AppState::normalize(start, g));
                     }
                     st.drag_current = Some(g);
                 }
             }
+            // Update hover independently of the current tool. Without this,
+            // Cairo-only controls never repaint while an annotation tool is active.
+            let new_hover = if st.dragging_palette || st.pointer_down || st.annotation_drag.is_some() || st.selection_drag.is_some() {
+                None
+            } else if st.mode == SessionMode::ColorPicker {
+                let buttons = toolbar::resolve_palette(&st.color_format_buttons, st.color_format_anchor());
+                toolbar::hit_test(&buttons, g.0, g.1)
+            } else {
+                let buttons = toolbar::resolve_palette(st.current_palette(), st.palette_anchor());
+                toolbar::hit_test(&buttons, g.0, g.1).or_else(|| {
+                    let submenu = st.submenu_buttons()?;
+                    let anchor = st.submenu_anchor()?;
+                    let buttons = toolbar::resolve_palette(submenu, anchor);
+                    toolbar::hit_test(&buttons, g.0, g.1)
+                })
+            };
+            let hover_changed = st.hovered_control != new_hover;
+            st.hovered_control = new_hover;
             if redraw_all {
                 st.redraw_all();
-            } else if st.mode == SessionMode::ColorPicker || st.tool == Tool::Selection {
+            } else if hover_changed || st.mode == SessionMode::ColorPicker || st.tool == Tool::Selection {
                 // Only the loupe on the monitor under the pointer changes.
                 // Redrawing every fullscreen surface here makes pointer motion
                 // visibly lag on multi-monitor setups.
@@ -289,10 +377,15 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     }
     {
         let state = state.clone();
-        motion.connect_enter(move |_c, x, y| {
+        motion.connect_enter(move |controller, x, y| {
             let mut st = state.borrow_mut();
-            st.last_global_pos = to_global(&st, mon_idx, x, y);
-            st.active_monitor = Some(mon_idx);
+            let point = to_global(&st, mon_idx, x, y);
+            st.last_global_pos = point;
+            st.window_snap_modifier = controller.current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK);
+            // A grabbed pointer may have crossed the display boundary before
+            // an enter notification is delivered; use global coordinates.
+            st.track_pointer_monitor(point);
             st.redraw_all();
         });
     }
@@ -326,10 +419,13 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     {
         let state = state.clone();
         let area = area.downgrade();
-        click.connect_pressed(move |_g, _n, x, y| {
+        click.connect_pressed(move |gesture, n_press, x, y| {
             let mut st = state.borrow_mut();
             let g = to_global(&st, mon_idx, x, y);
             st.last_global_pos = g;
+            st.track_pointer_monitor(g);
+            st.window_snap_modifier = gesture.current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK);
 
             if st.mode == SessionMode::ColorPicker {
                 let anchor = st.color_format_anchor();
@@ -339,13 +435,16 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                     st.redraw_all();
                     return;
                 }
+                if toolbar::hit_test_chrome(&buttons, g.0, g.1) {
+                    return;
+                }
                 drop(st);
                 export::finalize_color_pick(&state, g);
                 return;
             }
 
             let anchor = st.palette_anchor();
-            let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
+            let palette = toolbar::resolve_palette(st.current_palette(), anchor);
             if let Some(id) = toolbar::hit_test(&palette, g.0, g.1) {
                 if id == toolbar::PALETTE_HANDLE_ID {
                     st.dragging_palette = true;
@@ -353,6 +452,8 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                     st.palette_offset_at_drag_start = st.palette_offset;
                 } else {
                     st.pending_text_pos = None;
+                    st.pending_text_edit = None;
+                    st.pending_text_buffer.clear();
                     drop(st);
                     handle_toolbar_action(id, &state);
                 }
@@ -361,10 +462,54 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                 }
                 return;
             }
-
-            if st.begin_annotation_drag(g) {
+            // Submenus are independent floating rows. Never interpret their
+            // clicks, padding or shadows as an annotation gesture.
+            if let (Some(items), Some(anchor)) = (st.submenu_buttons(), st.submenu_anchor()) {
+                let submenu = toolbar::resolve_palette(items, anchor);
+                if let Some(id) = toolbar::hit_test(&submenu, g.0, g.1) {
+                    st.pending_text_pos = None;
+                    st.pending_text_edit = None;
+                    st.pending_text_buffer.clear();
+                    drop(st);
+                    handle_toolbar_action(id, &state);
+                    // Tool selection updates the shared state, but it must
+                    // repaint all monitor surfaces to dismiss the submenu.
+                    state.borrow().redraw_all();
+                    return;
+                }
+                if toolbar::hit_test_chrome(&submenu, g.0, g.1) {
+                    return;
+                }
+            }
+            // Padding and separators belong to the toolbar, not the canvas.
+            if toolbar::hit_test_chrome(&palette, g.0, g.1) {
+                return;
+            }
+            if st.open_menu.take().is_some() {
+                st.hovered_control = None;
                 st.redraw_all();
                 return;
+            }
+
+            if st.tool == Tool::Selection && st.begin_selection_drag(g) {
+                st.redraw_all();
+                return;
+            }
+
+            if st.mode != SessionMode::Recording {
+                if n_press >= 2 && matches!(st.tool, Tool::Edit | Tool::Text)
+                    && st.begin_text_edit_at(g) {
+                    st.redraw_all();
+                    return;
+                }
+                if st.begin_annotation_drag(g) {
+                    st.redraw_all();
+                    return;
+                }
+                if st.tool == Tool::Edit {
+                    st.redraw_all();
+                    return;
+                }
             }
 
             // Drawing tools work directly on the frozen screenshot at any
@@ -384,12 +529,18 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     }
     {
         let state = state.clone();
-        click.connect_released(move |_g, _n, x, y| {
+        click.connect_released(move |gesture, _n, x, y| {
             let mut st = state.borrow_mut();
+            st.window_snap_modifier = gesture.current_event_state()
+                .contains(gdk::ModifierType::SHIFT_MASK);
             let _ = (x, y); // see comment above: last_global_pos is authoritative
 
             if st.annotation_drag.is_some() {
                 st.finish_annotation_drag();
+                st.redraw_all();
+                return;
+            }
+            if st.selection_drag.take().is_some() {
                 st.redraw_all();
                 return;
             }
@@ -414,6 +565,9 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
             match st.tool {
                 Tool::Selection => {
                     let rect = if distance < CLICK_THRESHOLD {
+                        if let Some(window) = st.hovered_window() {
+                            window.rect
+                        } else {
                         let click_mon = st.active_monitor.unwrap_or(mon_idx);
                         let mon = st.monitors[click_mon].clone();
                         (
@@ -422,36 +576,54 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                             mon.logical_width(),
                             mon.logical_height(),
                         )
+                        }
                     } else {
                         AppState::normalize(start, end)
                     };
                     st.selection = Some(rect);
-                    // No confirmation step: save + copy immediately.
-                    drop(st);
-                    export::finalize(&state, export::Action::Both);
-                    return;
+                    st.implicit_selection = false;
+                    // Refinement deliberately keeps the crop editable. Video
+                    // selection also stays visible until Record is pressed.
+                    if st.mode == SessionMode::Ocr && !st.refine_selection {
+                        drop(st);
+                        crate::ocr::recognize_selection(&state);
+                        return;
+                    }
+                    if st.mode == SessionMode::Scrolling && !st.refine_selection {
+                        drop(st);
+                        crate::scroll_capture::begin(&state);
+                        return;
+                    }
+                    if st.mode != SessionMode::Recording && !st.refine_selection {
+                        let pin = st.pin_on_capture;
+                        drop(st);
+                        if pin { crate::pin_selection(&state); }
+                        else { export::finalize(&state, export::Action::Default); }
+                        return;
+                    }
                 }
                 Tool::Rectangle => {
-                    let rect = AppState::normalize(start, end);
-                    let color = st.current_color;
-                    st.annotations.push(Annotation::Rectangle { rect, color });
-                    st.select_last_annotation();
+                    if distance >= CLICK_THRESHOLD {
+                        let rect = AppState::normalize(start, end);
+                        let color = st.current_color;
+                        st.add_annotation(Annotation::Rectangle { rect, color });
+                    }
                 }
                 Tool::Arrow => {
-                    let color = st.current_color;
-                    st.annotations.push(Annotation::Arrow {
-                        from: start,
-                        to: end,
-                        color,
-                    });
-                    st.select_last_annotation();
+                    if distance >= CLICK_THRESHOLD {
+                        let color = st.current_color;
+                        st.add_annotation(Annotation::Arrow { from: start, to: end, color });
+                    }
                 }
-                Tool::Blur => {
-                    let rect = AppState::normalize(start, end);
-                    st.annotations.push(Annotation::Blur { rect });
-                    st.select_last_annotation();
+                Tool::Blur | Tool::Gaussian | Tool::Redact => {
+                    if distance >= CLICK_THRESHOLD {
+                        let rect = AppState::normalize(start, end);
+                        if st.tool == Tool::Gaussian {st.add_annotation(Annotation::Gaussian {rect});}
+                        else if st.tool == Tool::Redact {st.add_annotation(Annotation::Redact {rect});}
+                        else {st.add_annotation(Annotation::Blur {rect});}
+                    }
                 }
-                Tool::Text => {}
+                Tool::Edit | Tool::Text => {}
                 Tool::Stepper => st.add_step(end),
             }
             st.redraw_all();
@@ -477,18 +649,123 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     area.add_controller(right_click);
 }
 
+/// Dismiss first, then ask the resident process for a *fresh* capture.
+/// This avoids capturing our own dark overlay and any currently highlighted crop.
+fn delayed_capture(state: &Rc<RefCell<AppState>>, seconds: u64) {
+    let (mode, output_mode) = {
+        let st = state.borrow();
+        (st.mode, st.output_mode)
+    };
+    crate::finish_session(state);
+    let app = gtk::Application::default();
+    glib::timeout_add_local_once(std::time::Duration::from_secs(seconds), move || {
+        if mode == SessionMode::Ocr {
+            app.activate_action("ocr", None);
+        } else {
+            use gtk::glib::prelude::ToVariant;
+            app.activate_action("screenshot-output", Some(&output_mode.as_arg().to_variant()));
+        }
+    });
+}
+
 fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
+    if let Some(index) = toolbar::color_index(id) {
+        let mut st = state.borrow_mut();
+        st.set_annotation_color(toolbar::ANNOTATION_COLORS[index]);
+        st.open_menu = None;
+        st.redraw_all();
+        return;
+    }
+    // Only one secondary group can be expanded. It is intentionally not a
+    // full settings panel; a second click dismisses it immediately.
+    let requested_menu = match id {
+        "draw" => Some(toolbar::ToolbarMenu::Drawing),
+        "effects" => Some(toolbar::ToolbarMenu::Effects),
+        "color-menu" => Some(toolbar::ToolbarMenu::Colors),
+        "more" => Some(toolbar::ToolbarMenu::More),
+        "rec-settings" => Some(toolbar::ToolbarMenu::Recording),
+        _ => None,
+    };
+    if let Some(menu) = requested_menu {
+        let mut st = state.borrow_mut();
+        st.open_menu = if st.open_menu == Some(menu) {None} else {Some(menu)};
+        st.hovered_control = None;
+        st.redraw_all();
+        return;
+    }
+    if !matches!(id, "rec-fps" | "rec-codec" | "rec-encoder" | "rec-delay" | "rec-indicator") {
+        let mut st = state.borrow_mut();
+        st.open_menu = None;
+        st.hovered_control = None;
+    }
     match id {
-        "save" => export::finalize(state, export::Action::Save),
-        "copy" => export::finalize(state, export::Action::Copy),
-        "done" => export::finalize(state, export::Action::Both),
+        "copy" => {
+            state.borrow_mut().ensure_monitor_selection();
+            export::finalize(state, export::Action::Copy);
+        }
+        "save" => {
+            state.borrow_mut().ensure_monitor_selection();
+            export::finalize(state, export::Action::Save);
+        }
         "cancel" => export::finalize(state, export::Action::Cancel),
+        "pin" => crate::request_pin(state),
+        "photo" => {
+            let mut st = state.borrow_mut();
+            st.mode = SessionMode::Screenshot;
+            st.tool = Tool::Selection;
+            st.selection = None;
+            st.hovered_control = None;
+            st.redraw_all();
+        }
+        "video" => {
+            let mut st = state.borrow_mut();
+            st.mode = SessionMode::Recording;
+            st.tool = Tool::Selection;
+            st.open_menu = None;
+            st.clear_annotations();
+            st.hovered_control = None;
+            st.redraw_all();
+        }
+        "audio" | "rec-fps" | "rec-encoder" | "rec-codec" | "rec-delay" | "rec-indicator" => {
+            let mut st = state.borrow_mut();
+            let cfg = &mut st.recording_settings;
+            match id {
+                "audio" => cfg.audio = cfg.audio.next(),
+                "rec-fps" => cfg.cycle_fps(),
+                "rec-encoder" => cfg.encoder = cfg.encoder.next(),
+                "rec-codec" => cfg.codec = cfg.codec.next(),
+                "rec-delay" => cfg.cycle_countdown(),
+                "rec-indicator" => cfg.show_indicator = !cfg.show_indicator,
+                _ => unreachable!(),
+            }
+            cfg.save();
+            st.redraw_all();
+        }
+        "rec-start" => crate::recording::start_from_selection(state),
+        "edit" => state.borrow_mut().set_tool(Tool::Edit),
         "rect" => state.borrow_mut().set_tool(Tool::Rectangle),
         "arrow" => state.borrow_mut().set_tool(Tool::Arrow),
         "blur" => state.borrow_mut().set_tool(Tool::Blur),
+        "gaussian" => state.borrow_mut().set_tool(Tool::Gaussian),
+        "redact" => {
+            let mut st = state.borrow_mut();
+            st.mode = SessionMode::Screenshot;
+            st.set_tool(Tool::Redact);
+        },
+        "ocr" => {
+            if state.borrow().selection.is_some() {
+                crate::ocr::recognize_selection(state);
+            } else {
+                let mut st = state.borrow_mut();
+                st.mode = SessionMode::Ocr;
+                st.set_tool(Tool::Selection);
+                st.refine_selection = false;
+            }
+        },
+        "refine" => state.borrow_mut().toggle_refinement(),
         "text" => state.borrow_mut().set_tool(Tool::Text),
         "step" => state.borrow_mut().set_tool(Tool::Stepper),
-        "sel" => state.borrow_mut().set_tool(Tool::Selection),
+        "sel" => { let mut st = state.borrow_mut(); st.mode = SessionMode::Screenshot; st.set_tool(Tool::Selection); st.refine_selection = false; },
         _ => {}
     }
 }
@@ -498,34 +775,49 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
     // Handle global overlay shortcuts before a focused toolbar button or
     // another child widget gets a chance to consume them.
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-    controller.connect_key_pressed(move |_c, key, _code, _mods| {
+    let release_state = state.clone();
+    controller.connect_key_released(move |_, key, _, mods| {
+        let mut st = release_state.borrow_mut();
+        let shift_held = mods.contains(gdk::ModifierType::SHIFT_MASK)
+            && !matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R);
+        if st.window_snap_modifier != shift_held {
+            st.window_snap_modifier = shift_held;
+            st.redraw_all();
+        }
+    });
+    controller.connect_key_pressed(move |_c, key, _code, mods| {
         let mut st = state.borrow_mut();
+        if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+            if !st.window_snap_modifier {
+                st.window_snap_modifier = true;
+                st.redraw_all();
+            }
+            return glib::Propagation::Proceed;
+        }
+        // Ctrl+S saves a flattened PNG.
+        if mods.contains(gdk::ModifierType::CONTROL_MASK) &&
+            (key == gdk::Key::s || key == gdk::Key::S) {
+            if st.pending_text_pos.is_some() { st.finish_text_entry(); }
+            drop(st);
+            state.borrow_mut().ensure_monitor_selection();
+            export::finalize(&state, export::Action::Save);
+            return glib::Propagation::Stop;
+        }
 
-        // While typing a text annotation, keys go to the text buffer first.
-        if let Some(pos) = st.pending_text_pos {
+        // Text editing has its own input buffer. Committing an edit is one
+        // undoable action; Escape discards the draft without changing history.
+        if st.pending_text_pos.is_some() {
             match key {
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    let text = st.pending_text_buffer.clone();
-                    if !text.is_empty() {
-                        let color = st.current_color;
-                        st.annotations.push(Annotation::Text { pos, text, color });
-                        st.select_last_annotation();
-                    }
-                    st.pending_text_pos = None;
-                    st.pending_text_buffer.clear();
-                }
+                gdk::Key::Return | gdk::Key::KP_Enter => st.finish_text_entry(),
                 gdk::Key::Escape => {
                     st.pending_text_pos = None;
                     st.pending_text_buffer.clear();
+                    st.pending_text_edit = None;
                 }
-                gdk::Key::BackSpace => {
-                    st.pending_text_buffer.pop();
-                }
+                gdk::Key::BackSpace => { st.pending_text_buffer.pop(); }
                 _ => {
                     if let Some(c) = key.to_unicode() {
-                        if !c.is_control() {
-                            st.pending_text_buffer.push(c);
-                        }
+                        if !c.is_control() { st.pending_text_buffer.push(c); }
                     }
                 }
             }
@@ -556,15 +848,85 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             return glib::Propagation::Stop;
         }
 
+        if st.mode == SessionMode::Recording {
+            if key == gdk::Key::Escape && st.open_menu.take().is_some() {
+                st.redraw_all();
+                return glib::Propagation::Stop;
+            }
+            match key {
+                gdk::Key::Escape => {
+                    drop(st);
+                    export::finalize(&state, export::Action::Cancel);
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    drop(st);
+                    crate::recording::start_from_selection(&state);
+                }
+                gdk::Key::a => { st.recording_settings.audio = st.recording_settings.audio.next(); st.recording_settings.save(); st.redraw_all(); }
+                gdk::Key::f => { st.recording_settings.cycle_fps(); st.recording_settings.save(); st.redraw_all(); }
+                gdk::Key::g => { st.recording_settings.encoder = st.recording_settings.encoder.next(); st.recording_settings.save(); st.redraw_all(); }
+                gdk::Key::c => { st.recording_settings.codec = st.recording_settings.codec.next(); st.recording_settings.save(); st.redraw_all(); }
+                gdk::Key::d => { st.recording_settings.cycle_countdown(); st.recording_settings.save(); st.redraw_all(); }
+                gdk::Key::i => { st.recording_settings.show_indicator = !st.recording_settings.show_indicator; st.recording_settings.save(); st.redraw_all(); }
+                _ => {}
+            }
+            return glib::Propagation::Stop;
+        }
+
+        if st.mode == SessionMode::Scrolling {
+            match key {
+                gdk::Key::Escape => {drop(st);export::finalize(&state,export::Action::Cancel);},
+                gdk::Key::Return | gdk::Key::KP_Enter => {drop(st);crate::scroll_capture::begin(&state);},
+                gdk::Key::x => {st.toggle_refinement();st.redraw_all();},
+                _ => {},
+            }
+            return glib::Propagation::Stop;
+        }
+
+        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y must take precedence over the
+        // unmodified Z key, which is the arrow drawing tool shortcut.
+        if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+            if key == gdk::Key::p || key == gdk::Key::P {
+                drop(st);
+                crate::request_pin(&state);
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::h || key == gdk::Key::H {
+                drop(st);
+                crate::finish_session(&state);
+                crate::history::show(&gtk::Application::default());
+                return glib::Propagation::Stop;
+            }
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let changed = match key {
+                gdk::Key::z | gdk::Key::Z if shift => st.redo(),
+                gdk::Key::z | gdk::Key::Z => st.undo(),
+                gdk::Key::y | gdk::Key::Y => st.redo(),
+                _ => return glib::Propagation::Proceed,
+            };
+            if changed { st.redraw_all(); }
+            return glib::Propagation::Stop;
+        }
+
         match key {
             gdk::Key::Escape => {
-                drop(st);
-                export::finalize(&state, export::Action::Cancel);
+                if st.open_menu.take().is_some() {
+                    st.redraw_all();
+                } else {
+                    drop(st);
+                    export::finalize(&state, export::Action::Cancel);
+                }
                 return glib::Propagation::Stop;
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
+                let is_ocr = st.mode == SessionMode::Ocr;
                 drop(st);
-                export::finalize(&state, export::Action::Copy);
+                if is_ocr {
+                    crate::ocr::recognize_selection(&state);
+                } else {
+                    state.borrow_mut().ensure_monitor_selection();
+                    export::finalize(&state, export::Action::Default);
+                }
                 return glib::Propagation::Stop;
             }
             gdk::Key::Delete => {
@@ -573,18 +935,45 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
                     return glib::Propagation::Stop;
                 }
             }
-            gdk::Key::p | gdk::Key::c => st.set_tool(Tool::Selection),
+            gdk::Key::p | gdk::Key::c => { st.mode = SessionMode::Screenshot; st.set_tool(Tool::Selection); st.refine_selection = false; },
+            gdk::Key::d => {
+                drop(st);
+                delayed_capture(&state, 3);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::x => st.toggle_refinement(),
+            gdk::Key::e => st.set_tool(Tool::Edit),
             gdk::Key::r => st.set_tool(Tool::Rectangle),
             gdk::Key::z => st.set_tool(Tool::Arrow),
             gdk::Key::u => st.set_tool(Tool::Blur),
+            gdk::Key::b => st.set_tool(Tool::Gaussian),
+            gdk::Key::g => { st.mode = SessionMode::Screenshot; st.set_tool(Tool::Redact); },
+            gdk::Key::o => {
+                if st.selection.is_some() {
+                    drop(st);
+                    crate::ocr::recognize_selection(&state);
+                    return glib::Propagation::Stop;
+                }
+                st.mode = SessionMode::Ocr;
+                st.set_tool(Tool::Selection);
+                st.refine_selection = false;
+            },
             gdk::Key::t => st.set_tool(Tool::Text),
             gdk::Key::s => st.set_tool(Tool::Stepper),
-            gdk::Key::_1 => st.current_color = PALETTE[0],
-            gdk::Key::_2 => st.current_color = PALETTE[1],
-            gdk::Key::_3 => st.current_color = PALETTE[2],
-            gdk::Key::_4 => st.current_color = PALETTE[3],
-            gdk::Key::_5 => st.current_color = PALETTE[4],
-            gdk::Key::_6 => st.current_color = PALETTE[5],
+            gdk::Key::v => {
+                st.mode = SessionMode::Recording;
+                st.tool = Tool::Selection;
+                st.open_menu = None;
+                st.annotations.clear();
+                st.selected_annotation = None;
+                st.hovered_control = None;
+            },
+            gdk::Key::_1 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[0]),
+            gdk::Key::_2 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[1]),
+            gdk::Key::_3 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[2]),
+            gdk::Key::_4 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[3]),
+            gdk::Key::_5 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[4]),
+            gdk::Key::_6 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[5]),
             _ => {}
         }
         st.redraw_all();
@@ -606,11 +995,20 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
     } else {
         None
     };
-    let sel = live_selection.or(st.selection);
+    let hovered_window = if st.mode != SessionMode::ColorPicker && st.hovered_control.is_none() {
+        st.hovered_window()
+    } else { None };
+    let sel = live_selection.or(st.selection).or_else(|| hovered_window.map(|w|w.rect));
+    let visible_crop = if st.implicit_selection && live_selection.is_none() {
+        None
+    } else { sel };
 
     if st.mode == SessionMode::ColorPicker {
         // The picker must show the captured colors without a dark overlay.
-    } else if let Some(rect) = sel {
+    } else if st.implicit_selection && live_selection.is_none() {
+        // Annotation tools work on one monitor by default, but that implicit
+        // export bound is not an explicit crop and must not dim other screens.
+    } else if let Some(rect) = visible_crop {
         cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
         cr.rectangle(0.0, 0.0, w, h);
@@ -628,13 +1026,52 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         let _ = cr.fill();
     }
 
-    for ann in &st.annotations {
-        draw_annotation(cr, ann, &to_local);
+    draw_effects(cr, &st, mon, sel);
+
+    if st.active_monitor == Some(mon_idx) {
+        if let Some(window) = hovered_window {
+            let (lx,ly)=to_local(window.rect.0,window.rect.1);
+            let label: String = window.title.chars().take(48).collect();
+            let _=cr.save();
+            cr.select_font_face(FONT_FAMILY,gtk::cairo::FontSlant::Normal,gtk::cairo::FontWeight::Normal);
+            cr.set_font_size(12.0);
+            let width = cr.text_extents(&label).map(|e|e.width()+20.0).unwrap_or(100.0).max(40.0);
+            rounded_rect_path(cr,lx+8.0,ly+8.0,width,26.0,6.0);
+            cr.set_source_rgba(0.08,0.10,0.14,0.88);
+            let _=cr.fill();
+            cr.set_source_rgb(0.94,0.96,0.97);
+            cr.move_to(lx+18.0,ly+26.0);
+            let _=cr.show_text(&label);
+            let _=cr.restore();
+        }
     }
+
+    for (index, ann) in st.annotations.iter().enumerate() {
+        if st.pending_text_edit != Some(index) {
+            draw_annotation(cr, ann, &to_local);
+        }
+    }
+    // Opaque redaction stays visually on top of vector annotations,
+    // consistent with the security-critical export order.
+    if let Some((sx,sy,sw,sh)) = sel {
+        let _ = cr.save();
+        cr.rectangle(sx - mon.x as f64, sy - mon.y as f64, sw, sh);
+        cr.clip();
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        for ann in &st.annotations {
+            if let Annotation::Redact { rect: (x,y,w,h) } = ann {
+                cr.rectangle(x - mon.x as f64, y - mon.y as f64, *w, *h);
+                let _ = cr.fill();
+            }
+        }
+        let _ = cr.restore();
+    }
+
     if let Some(annotation) = st
         .selected_annotation
         .and_then(|index| st.annotations.get(index))
-        .filter(|annotation| annotation.tool() == st.tool)
+        .filter(|annotation| st.pending_text_pos.is_none()
+            && (st.tool == Tool::Edit || annotation.tool() == st.tool))
     {
         draw_annotation_selection(cr, annotation, &to_local);
     }
@@ -655,6 +1092,12 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 Tool::Blur => Some(Annotation::Blur {
                     rect: AppState::normalize(start, cur),
                 }),
+                Tool::Gaussian => Some(Annotation::Gaussian {
+                    rect: AppState::normalize(start, cur),
+                }),
+                Tool::Redact => Some(Annotation::Redact {
+                    rect: AppState::normalize(start, cur),
+                }),
                 Tool::Stepper => Some(Annotation::Step {
                     pos: cur,
                     number: st
@@ -668,8 +1111,40 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 _ => None,
             };
             if let Some(a) = preview {
-                draw_annotation(cr, &a, &to_local);
+                if let Some(tile) = make_effect_tile(&st,&a) {
+                    let _ = cr.save();
+                    cr.translate(tile.x - mon.x as f64,tile.y - mon.y as f64);
+                    cr.scale(1.0/st.pixel_scale,1.0/st.pixel_scale);
+                    if cr.set_source_surface(&tile.image,0.0,0.0).is_ok() {let _ = cr.paint();}
+                    let _ = cr.restore();
+                } else { draw_annotation(cr, &a, &to_local); }
             }
+        }
+    }
+
+    // Refinement mode displays four precise corner handles and dimensions.
+    if st.tool == Tool::Selection && st.refine_selection {
+        if let Some((x,y,w,h)) = st.selection {
+            let _ = cr.save();
+            for (gx,gy) in [(x,y),(x+w,y),(x,y+h),(x+w,y+h)] {
+                let (lx,ly) = to_local(gx,gy);
+                cr.set_source_rgb(0.08,0.12,0.16);
+                cr.rectangle(lx-6.0,ly-6.0,12.0,12.0);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.86,0.96,0.96);
+                cr.rectangle(lx-4.0,ly-4.0,8.0,8.0);
+                let _ = cr.fill();
+            }
+            let (lx,ly)=to_local(x,y);
+            cr.set_source_rgba(0.08,0.11,0.14,0.92);
+            rounded_rect_path(cr,lx,ly+h+8.0,115.0,24.0,6.0);
+            let _=cr.fill();
+            cr.select_font_face(FONT_FAMILY,gtk::cairo::FontSlant::Normal,gtk::cairo::FontWeight::Normal);
+            cr.set_font_size(11.0);
+            cr.set_source_rgb(0.89,0.94,0.96);
+            cr.move_to(lx+9.0,ly+h+24.0);
+            let _=cr.show_text(&format!("{} × {} px",(w*st.pixel_scale).round() as i32,(h*st.pixel_scale).round() as i32));
+            let _=cr.restore();
         }
     }
 
@@ -698,17 +1173,13 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         draw_selection_loupe(cr, w, h, &st, mon);
     }
 
-    // Active-monitor indicator: a bright border around whichever monitor
-    // the cursor is currently over.
+    // Keep multi-monitor focus identifiable without drawing a saturated,
+    // four-pixel blue frame around the entire screenshot.
     if st.active_monitor == Some(mon_idx) {
-        cr.set_source_rgba(0.30, 0.65, 1.0, 0.9);
-        cr.set_line_width(4.0);
-        cr.rectangle(2.0, 2.0, w - 4.0, h - 4.0);
+        cr.set_source_rgba(0.87, 0.91, 0.94, 0.28);
+        cr.set_line_width(1.0);
+        cr.rectangle(0.5, 0.5, w - 1.0, h - 1.0);
         let _ = cr.stroke();
-    }
-
-    if !st.toolbar_buttons.is_empty() {
-        toolbar::draw_toolbar(cr, &st.toolbar_buttons, None, to_local);
     }
 
     // The palette always renders on whichever monitor it's currently
@@ -718,30 +1189,103 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         if st.mode == SessionMode::ColorPicker {
             let anchor = st.color_format_anchor();
             let formats = toolbar::resolve_palette(&st.color_format_buttons, anchor);
-            toolbar::draw_toolbar(cr, &formats, Some(st.color_format.id()), to_local);
+            toolbar::draw_toolbar(
+                cr, &formats, Some(st.color_format.id()), st.hovered_control, None,
+                (false, false), to_local, None,
+            );
+        } else if st.mode == SessionMode::Scrolling {
+            let note = "DRAG A REGION  ·  ENTER TO START  ·  X TO ADJUST";
+            let x=(w*0.5-192.0).max(8.0);
+            cr.set_source_rgba(0.085,0.095,0.11,0.95);
+            cr.rectangle(x,14.0,384.0,36.0);
+            let _=cr.fill();
+            cr.set_source_rgba(0.91,0.92,0.94,1.0);
+            cr.select_font_face("DejaVu Sans",gtk::cairo::FontSlant::Normal,gtk::cairo::FontWeight::Normal);
+            cr.set_font_size(12.0);
+            cr.move_to(x+15.0,37.0);
+            let _=cr.show_text(note);
         } else {
             let anchor = st.palette_anchor();
-            let palette = toolbar::resolve_palette(&st.palette_buttons, anchor);
+            let palette = toolbar::resolve_palette(st.current_palette(), anchor);
             let active_tool = match st.tool {
                 Tool::Selection => "sel",
+                Tool::Edit => "edit",
                 Tool::Rectangle => "rect",
                 Tool::Arrow => "arrow",
                 Tool::Blur => "blur",
+                Tool::Gaussian => "gaussian",
+                Tool::Redact => "redact",
                 Tool::Text => "text",
                 Tool::Stepper => "step",
             };
-            toolbar::draw_toolbar(cr, &palette, Some(active_tool), to_local);
+            let active_id = if st.mode == SessionMode::Recording { None } else if st.mode == SessionMode::Ocr { Some("ocr") } else if st.refine_selection && st.tool == Tool::Selection {Some("refine")} else { Some(active_tool) };
+            let main_active = match st.open_menu {
+                Some(toolbar::ToolbarMenu::Drawing | toolbar::ToolbarMenu::Effects) => Some("draw"),
+                Some(toolbar::ToolbarMenu::Colors) => Some("color-menu"),
+                Some(toolbar::ToolbarMenu::More) => Some("more"),
+                Some(toolbar::ToolbarMenu::Recording) => Some("rec-settings"),
+                None if st.mode == SessionMode::Recording => None,
+                None if matches!(st.tool, Tool::Selection | Tool::Edit) => active_id,
+                None => Some("draw"),
+            };
+            let main_hover = if st.open_menu.is_none() {st.hovered_control} else {None};
+            toolbar::draw_toolbar(
+                cr, &palette, main_active, main_hover,
+                (st.mode != SessionMode::Recording).then_some(st.current_color),
+                (st.can_undo(), st.can_redo()),
+                to_local,
+                (st.mode == SessionMode::Recording).then_some(&st.recording_settings),
+            );
+            // An armed Pin operation must look different from an inert button.
+            // This is drawn only on the overlay and never enters the screenshot.
+            let instruction = if st.pin_on_capture && st.selection.is_none() {
+                Some("PIN: DRAG AREA  /  SHIFT+CLICK WINDOW")
+            } else if st.window_snap_modifier && st.tool == Tool::Selection {
+                Some("SHIFT+CLICK TO CAPTURE WINDOW")
+            } else {
+                None
+            };
+            if let Some(instruction) = instruction {
+                let _ = cr.save();
+                cr.select_font_face(FONT_FAMILY, gtk::cairo::FontSlant::Normal,
+                                    gtk::cairo::FontWeight::Normal);
+                cr.set_font_size(11.0);
+                let width = cr.text_extents(instruction).map(|e| e.width() + 24.0).unwrap_or(245.0);
+                let x = (anchor.0 + toolbar::buttons_width(st.current_palette()) * 0.5
+                    - mon.x as f64 - width * 0.5).max(6.0);
+                let y = anchor.1 - mon.y as f64 + 56.0;
+                rounded_rect_path(cr, x, y, width, 26.0, 7.0);
+                cr.set_source_rgba(0.085, 0.095, 0.11, 0.93);
+                let _ = cr.fill();
+                cr.set_source_rgb(0.91, 0.93, 0.95);
+                cr.move_to(x + 12.0, y + 18.0);
+                let _ = cr.show_text(instruction);
+                let _ = cr.restore();
+            }
+            if let (Some(buttons), Some(anchor)) = (st.submenu_buttons(), st.submenu_anchor()) {
+                let submenu = toolbar::resolve_palette(buttons, anchor);
+                toolbar::draw_toolbar(
+                    cr, &submenu, active_id, st.hovered_control,
+                    (st.mode != SessionMode::Recording).then_some(st.current_color),
+                    (st.can_undo(), st.can_redo()),
+                    to_local,
+                    (st.mode == SessionMode::Recording).then_some(&st.recording_settings),
+                );
+            }
         }
     }
 }
 
 fn draw_selection_loupe(cr: &Context, w: f64, h: f64, st: &AppState, mon: &crate::state::Monitor) {
-    const RADIUS: f64 = 92.0;
-    const CURSOR_GAP: f64 = 24.0;
+    const RADIUS: f64 = 76.0;
+    const CURSOR_GAP: f64 = 22.0;
     const EDGE_MARGIN: f64 = 10.0;
 
     let cursor_x = st.last_global_pos.0 - mon.x as f64;
     let cursor_y = st.last_global_pos.1 - mon.y as f64;
+    if cursor_x < 0.0 || cursor_y < 0.0 || cursor_x >= w || cursor_y >= h {
+        return;
+    }
     let place_axis = |cursor: f64, extent: f64| {
         let after = cursor + CURSOR_GAP + RADIUS;
         let before = cursor - CURSOR_GAP - RADIUS;
@@ -845,11 +1389,11 @@ fn draw_selection_loupe(cr: &Context, w: f64, h: f64, st: &AppState, mon: &crate
     let _ = cr.restore();
 
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.95);
-    cr.set_line_width(5.0);
+    cr.set_line_width(3.0);
     cr.arc(center_x, center_y, RADIUS, 0.0, std::f64::consts::TAU);
     let _ = cr.stroke();
-    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
-    cr.set_line_width(2.5);
+    cr.set_source_rgba(0.74, 0.89, 0.87, 0.95);
+    cr.set_line_width(1.5);
     cr.arc(center_x, center_y, RADIUS - 1.0, 0.0, std::f64::consts::TAU);
     let _ = cr.stroke();
 
@@ -902,7 +1446,7 @@ fn draw_loupe_label(
     rounded_rect_path(cr, box_x, box_y, box_width, BOX_HEIGHT, BOX_HEIGHT / 2.0);
     cr.set_source_rgba(0.04, 0.05, 0.07, 0.96);
     let _ = cr.fill_preserve();
-    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+    cr.set_source_rgba(0.74, 0.89, 0.87, 0.95);
     cr.set_line_width(1.5);
     let _ = cr.stroke();
 
@@ -1003,11 +1547,31 @@ fn draw_annotation_selection(
     cr.set_line_width(3.5);
     cr.rectangle(lx, ly, width, height);
     let _ = cr.stroke();
-    cr.set_source_rgba(0.55, 0.82, 1.0, 1.0);
+    cr.set_source_rgba(0.74, 0.89, 0.87, 0.95);
     cr.set_line_width(1.8);
     cr.rectangle(lx, ly, width, height);
     let _ = cr.stroke();
+    cr.set_dash(&[], 0.0);
+    // Solid draggable handles. Keep them fixed-size regardless of the shape.
+    for (_, pos) in annotation.handles() {
+        let (x, y) = to_local(pos.0, pos.1);
+        cr.set_source_rgba(0.07, 0.11, 0.14, 0.95);
+        cr.rectangle(x - 5.5, y - 5.5, 11.0, 11.0);
+        let _ = cr.fill();
+        cr.set_source_rgb(0.76, 0.96, 0.93);
+        cr.rectangle(x - 4.0, y - 4.0, 8.0, 8.0);
+        let _ = cr.fill();
+    }
     let _ = cr.restore();
+}
+
+/// Only the white annotation swatch uses dark step digits.
+/// All other colors use white, irrespective of relative luminance.
+fn step_text_color(fill: (f64, f64, f64)) -> (f64, f64, f64) {
+    let is_white = (fill.0 - 1.0).abs() < 0.001
+        && (fill.1 - 1.0).abs() < 0.001
+        && (fill.2 - 1.0).abs() < 0.001;
+    if is_white { (0.06, 0.07, 0.09) } else { (1.0, 1.0, 1.0) }
 }
 
 pub(crate) fn draw_annotation(
@@ -1042,15 +1606,8 @@ pub(crate) fn draw_annotation(
             }
             let _ = cr.stroke();
         }
-        Annotation::Blur { rect } => {
-            // Live preview only -- actual pixelation is baked into the pixel
-            // buffer at export time (see export.rs). Here we just show a
-            // translucent hatched placeholder so the user knows it's marked.
-            let (lx, ly) = to_local(rect.0, rect.1);
-            cr.set_source_rgba(0.6, 0.6, 0.6, 0.5);
-            cr.rectangle(lx, ly, rect.2, rect.3);
-            let _ = cr.fill();
-        }
+        // Raster effects are drawn by draw_effects using screenshot pixels.
+        Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => {}
         Annotation::Text { pos, text, color } => {
             let (lx, ly) = to_local(pos.0, pos.1);
             cr.set_source_rgba(color.0, color.1, color.2, 1.0);
@@ -1080,7 +1637,8 @@ pub(crate) fn draw_annotation(
             );
             cr.set_font_size(20.0);
             if let Ok(extents) = cr.text_extents(&label) {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                let (r, g, b) = step_text_color(*color);
+                cr.set_source_rgb(r, g, b);
                 cr.move_to(
                     lx - extents.width() / 2.0 - extents.x_bearing(),
                     ly - extents.height() / 2.0 - extents.y_bearing(),
@@ -1094,6 +1652,15 @@ pub(crate) fn draw_annotation(
 #[cfg(test)]
 mod tests {
     use super::loupe_label_position;
+
+    #[test]
+    fn white_step_markers_render_with_dark_numbers() {
+        let white = super::step_text_color((1.0, 1.0, 1.0));
+        assert!(white.0 < 0.2 && white.1 < 0.2 && white.2 < 0.2);
+        assert_eq!(super::step_text_color((0.0, 0.0, 0.0)), (1.0, 1.0, 1.0));
+        assert_eq!(super::step_text_color((1.0, 0.75, 0.35)), (1.0, 1.0, 1.0));
+        assert_eq!(super::step_text_color((0.31, 0.80, 0.59)), (1.0, 1.0, 1.0));
+    }
 
     #[test]
     fn loupe_label_prefers_below_then_above() {

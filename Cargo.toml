@@ -1,20 +1,21 @@
 [package]
 name = "jushot"
-version = "0.1.0"
+version = "1.0.0-rc.16"
 edition = "2021"
-description = "Screenshot and annotation tool for Hyprland"
+description = "Native screenshot, annotation and screen recorder for Hyprland"
 license = "Apache-2.0"
 repository = "https://github.com/yuukinoe/jushot"
 readme = "README.md"
 
 [dependencies]
-gtk4 = "0.9"
+gtk4 = { version = "0.9", features = ["v4_8"] }
 gtk4-layer-shell = "0.4"
 anyhow = "1"
 chrono = "0.4"
 image = "0.25"
-imageproc = "0.25"
-ab_glyph = "0.2"
+# Pure-Rust OCR engine; models are embedded in the executable at build time.
+ocrs = "=0.12.2"
+rten = "=0.24.0"
 libwayshot = { path = "vendor/libwayshot", default-features = false }
 memmap2 = "0.9"
 tempfile = "3"

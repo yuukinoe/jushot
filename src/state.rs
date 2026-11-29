@@ -51,6 +51,9 @@ pub const DEFAULT_SELECTION_ZOOM: f64 = 8.0;
 pub enum SessionMode {
     Screenshot,
     ColorPicker,
+    Recording,
+    Ocr,
+    Scrolling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,9 +103,12 @@ impl ColorFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Selection,
+    Edit,
     Rectangle,
     Arrow,
     Blur,
+    Gaussian,
+    Redact,
     Text,
     Stepper,
 }
@@ -119,6 +125,13 @@ pub enum Annotation {
         color: (f64, f64, f64),
     },
     Blur {
+        rect: GlobalRect,
+    },
+    Gaussian {
+        rect: GlobalRect,
+    },
+    /// Opaque replacement of source pixels; never a reversible blur.
+    Redact {
         rect: GlobalRect,
     },
     Text {
@@ -139,6 +152,8 @@ impl Annotation {
             Self::Rectangle { .. } => Tool::Rectangle,
             Self::Arrow { .. } => Tool::Arrow,
             Self::Blur { .. } => Tool::Blur,
+            Self::Gaussian { .. } => Tool::Gaussian,
+            Self::Redact { .. } => Tool::Redact,
             Self::Text { .. } => Tool::Text,
             Self::Step { .. } => Tool::Stepper,
         }
@@ -146,7 +161,7 @@ impl Annotation {
 
     pub fn bounds(&self) -> GlobalRect {
         match self {
-            Self::Rectangle { rect, .. } | Self::Blur { rect } => *rect,
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => *rect,
             Self::Arrow { from, to, .. } => {
                 let (x, y, w, h) = AppState::normalize(*from, *to);
                 (x - 14.0, y - 14.0, w + 28.0, h + 28.0)
@@ -156,6 +171,61 @@ impl Annotation {
                 (pos.0, pos.1, width, 28.0)
             }
             Self::Step { pos, .. } => (pos.0 - 18.0, pos.1 - 18.0, 36.0, 36.0),
+        }
+    }
+
+    /// Handles are in global logical coordinates so they work across monitors.
+    pub fn handles(&self) -> Vec<(ResizeHandle, (f64, f64))> {
+        match self {
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => {
+                let (x, y, w, h) = *rect;
+                vec![
+                    (ResizeHandle::TopLeft, (x, y)),
+                    (ResizeHandle::TopRight, (x + w, y)),
+                    (ResizeHandle::BottomLeft, (x, y + h)),
+                    (ResizeHandle::BottomRight, (x + w, y + h)),
+                ]
+            }
+            Self::Arrow { from, to, .. } => vec![
+                (ResizeHandle::ArrowStart, *from),
+                (ResizeHandle::ArrowEnd, *to),
+            ],
+            // Text and numbered steps are movable; only geometric shapes
+            // expose resize handles at present.
+            Self::Text { .. } | Self::Step { .. } => Vec::new(),
+        }
+    }
+
+    pub fn resized(&self, handle: ResizeHandle, point: (f64, f64)) -> Self {
+        match self {
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => {
+                let (x, y, w, h) = *rect;
+                let opposite = match handle {
+                    ResizeHandle::TopLeft => (x + w, y + h),
+                    ResizeHandle::TopRight => (x, y + h),
+                    ResizeHandle::BottomLeft => (x + w, y),
+                    ResizeHandle::BottomRight => (x, y),
+                    _ => return self.clone(),
+                };
+                let mut new_rect = AppState::normalize(opposite, point);
+                new_rect.2 = new_rect.2.max(4.0);
+                new_rect.3 = new_rect.3.max(4.0);
+                if let Self::Rectangle { color, .. } = self {
+                    Self::Rectangle { rect: new_rect, color: *color }
+                } else if matches!(self, Self::Gaussian { .. }) {
+                    Self::Gaussian { rect: new_rect }
+                } else if matches!(self, Self::Redact { .. }) {
+                    Self::Redact { rect: new_rect }
+                } else {
+                    Self::Blur { rect: new_rect }
+                }
+            }
+            Self::Arrow { from, to, color } => match handle {
+                ResizeHandle::ArrowStart => Self::Arrow { from: point, to: *to, color: *color },
+                ResizeHandle::ArrowEnd => Self::Arrow { from: *from, to: point, color: *color },
+                _ => self.clone(),
+            },
+            _ => self.clone(),
         }
     }
 
@@ -185,6 +255,12 @@ impl Annotation {
                 color: *color,
             },
             Self::Blur { rect } => Self::Blur {
+                rect: translate_rect(*rect),
+            },
+            Self::Gaussian { rect } => Self::Gaussian {
+                rect: translate_rect(*rect),
+            },
+            Self::Redact { rect } => Self::Redact {
                 rect: translate_rect(*rect),
             },
             Self::Text { pos, text, color } => Self::Text {
@@ -260,7 +336,26 @@ pub struct AnnotationDrag {
     index: usize,
     pointer_start: (f64, f64),
     original: Annotation,
+    handle: Option<ResizeHandle>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    ArrowStart,
+    ArrowEnd,
+}
+
+#[derive(Debug, Clone)]
+struct AnnotationHistory {
+    annotations: Vec<Annotation>,
+    selected_annotation: Option<usize>,
+}
+
+const HISTORY_LIMIT: usize = 100;
 
 /// Hit-testable button drawn as part of the on-canvas toolbar.
 #[derive(Debug, Clone)]
@@ -270,10 +365,63 @@ pub struct ToolbarButton {
     pub label: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionHandle { Move, TopLeft, TopRight, BottomLeft, BottomRight }
+
+#[derive(Debug, Clone, Copy)]
+pub struct SelectionDrag {
+    pub handle: SelectionHandle,
+    pub start: (f64,f64),
+    pub original: GlobalRect,
+}
+
+/// Screenshot output policy is selected at invocation time using --output.
+/// Enter and quick region capture use this policy; toolbar overrides are optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Save,
+    Clipboard,
+    Both,
+}
+
+impl OutputMode {
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value {
+            "save" => Some(Self::Save),
+            "clipboard" => Some(Self::Clipboard),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Save => "save",
+            Self::Clipboard => "clipboard",
+            Self::Both => "both",
+        }
+    }
+
+    /// Normal completion is automatic; a toolbar action is only shown for
+    /// an action not already performed by that output policy.
+    pub fn override_action(self) -> Option<&'static str> {
+        match self {
+            Self::Save => Some("copy"),
+            Self::Clipboard => Some("save"),
+            Self::Both => None,
+        }
+    }
+}
+
 pub struct AppState {
     pub mode: SessionMode,
-    /// Whether automatic completion may also write a screenshot file.
-    pub save_enabled: bool,
+    pub output_mode: OutputMode,
+    /// CLI --open-with: bypass normal save/copy and launch an image viewer after saving.
+    pub open_with: Option<String>,
+    /// Full-monitor bounds were generated for annotation editing, not selected as a crop.
+    pub implicit_selection: bool,
+    /// CLI --pin: select and immediately pin rather than save.
+    pub pin_on_capture: bool,
     pub monitors: Vec<Monitor>,
     /// Merged screenshot of the whole layout as produced by libwayshot.
     pub full_image: RgbaImage,
@@ -282,6 +430,14 @@ pub struct AppState {
     /// Uniform logical-to-pixel scale used by libwayshot's merged canvas.
     pub pixel_scale: f64,
     pub selection: Option<GlobalRect>,
+    /// Visible client geometry at the moment we freeze the screenshot.
+    pub visible_windows: Vec<crate::windows::WindowCandidate>,
+    /// Hold Shift to preview and pick a detected window; otherwise select a free-form region.
+    pub window_snap_modifier: bool,
+    /// Refinement keeps the selection instead of immediately exporting.
+    pub refine_selection: bool,
+    pub selection_drag: Option<SelectionDrag>,
+    pub effect_cache: std::cell::RefCell<crate::overlay::EffectCache>,
     pub drag_start: Option<(f64, f64)>,
     pub drag_current: Option<(f64, f64)>,
     /// True between button-press and button-release. We don't rely on GTK's
@@ -301,12 +457,23 @@ pub struct AppState {
     pub annotations: Vec<Annotation>,
     pub selected_annotation: Option<usize>,
     pub annotation_drag: Option<AnnotationDrag>,
+    undo_stack: Vec<AnnotationHistory>,
+    redo_stack: Vec<AnnotationHistory>,
     pub current_color: (f64, f64, f64),
-    pub toolbar_buttons: Vec<ToolbarButton>,
-    /// Persistent tool palette -- always visible, unlike `toolbar_buttons`.
+    /// Pointer hover over a toolbar control, used for precise feedback and hints.
+    pub hovered_control: Option<&'static str>,
+    /// Persistent compact tool palette.
     pub palette_buttons: Vec<ToolbarButton>,
+    pub open_menu: Option<crate::toolbar::ToolbarMenu>,
+    pub drawing_buttons: Vec<ToolbarButton>,
+    pub effect_buttons: Vec<ToolbarButton>,
+    pub swatch_buttons: Vec<ToolbarButton>,
+    pub more_buttons: Vec<ToolbarButton>,
+    pub recording_options_buttons: Vec<ToolbarButton>,
     pub color_format: ColorFormat,
     pub color_format_buttons: Vec<ToolbarButton>,
+    pub recording_buttons: Vec<ToolbarButton>,
+    pub recording_settings: crate::recording::RecordingSettings,
     /// User-controlled offset from the palette's default top-center position;
     /// draggable via its handle, see toolbar::PALETTE_HANDLE_ID.
     pub palette_offset: (f64, f64),
@@ -318,6 +485,7 @@ pub struct AppState {
     pub done: bool,
     pub pending_text_pos: Option<(f64, f64)>,
     pub pending_text_buffer: String,
+    pub pending_text_edit: Option<usize>,
     /// Every monitor's drawing area, so an event on one window can force a
     /// repaint of all of them (needed since a selection/annotation drawn
     /// while dragging can span more than one monitor at once).
@@ -339,18 +507,37 @@ impl AppState {
         mode: SessionMode,
         save_enabled: bool,
     ) -> Self {
+        Self::new_with_output(monitors, full_image, mode,
+            if save_enabled { OutputMode::Both } else { OutputMode::Clipboard })
+    }
+
+    pub fn new_with_output(
+        monitors: Vec<Monitor>,
+        full_image: RgbaImage,
+        mode: SessionMode,
+        output_mode: OutputMode,
+    ) -> Self {
         let pixel_origin = crate::capture::canvas_origin(&monitors);
         let pixel_scale = crate::capture::canvas_scale(&monitors);
-        let palette_buttons = crate::toolbar::layout_palette_buttons();
+        let palette_buttons = crate::toolbar::layout_palette_buttons(output_mode);
         let color_format_buttons = crate::toolbar::layout_color_format_buttons();
+        let recording_buttons = crate::toolbar::layout_recording_buttons();
         Self {
             mode,
-            save_enabled,
+            output_mode,
+            open_with: None,
+            implicit_selection: false,
+            pin_on_capture: false,
             monitors,
             full_image,
             pixel_origin,
             pixel_scale,
             selection: None,
+            visible_windows: Vec::new(),
+            window_snap_modifier: false,
+            refine_selection: false,
+            selection_drag: None,
+            effect_cache: std::cell::RefCell::new(crate::overlay::EffectCache::default()),
             drag_start: None,
             drag_current: None,
             pointer_down: false,
@@ -361,11 +548,21 @@ impl AppState {
             annotations: Vec::new(),
             selected_annotation: None,
             annotation_drag: None,
-            current_color: (1.0, 0.2, 0.2), // default red, like satty
-            toolbar_buttons: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_color: crate::toolbar::ANNOTATION_COLORS[0],
+            hovered_control: None,
             palette_buttons,
+            open_menu: None,
+            drawing_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Drawing),
+            effect_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Effects),
+            swatch_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Colors),
+            more_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::More),
+            recording_options_buttons: crate::toolbar::layout_submenu_buttons(crate::toolbar::ToolbarMenu::Recording),
             color_format: ColorFormat::Hex,
             color_format_buttons,
+            recording_buttons,
+            recording_settings: crate::recording::RecordingSettings::load(),
             palette_offset: (0.0, 16.0),
             dragging_palette: false,
             palette_drag_anchor: None,
@@ -373,6 +570,7 @@ impl AppState {
             done: false,
             pending_text_pos: None,
             pending_text_buffer: String::new(),
+            pending_text_edit: None,
             redraw_areas: Vec::new(),
         }
     }
@@ -386,6 +584,72 @@ impl AppState {
         (x, y, w, h)
     }
 
+    /// Arming Pin does not render an empty crop. The next region/window
+    /// selection pins the image instead of saving or copying it.
+    pub fn arm_pin_capture(&mut self) {
+        self.mode = SessionMode::Screenshot;
+        self.set_tool(Tool::Selection);
+        self.selection = None;
+        self.implicit_selection = false;
+        self.refine_selection = false;
+        self.pin_on_capture = true;
+        self.open_menu = None;
+    }
+
+    pub fn hovered_window(&self) -> Option<&crate::windows::WindowCandidate> {
+        if !self.window_snap_modifier || self.tool != Tool::Selection
+            || self.pointer_down || self.selection_drag.is_some()
+            { return None; }
+        if self.refine_selection && self.selection.is_some_and(|(x,y,w,h)| {
+            self.last_global_pos.0 >= x && self.last_global_pos.0 <= x+w &&
+            self.last_global_pos.1 >= y && self.last_global_pos.1 <= y+h
+        }) { return None; }
+        crate::windows::at(&self.visible_windows, self.last_global_pos)
+    }
+
+    pub fn toggle_refinement(&mut self) {
+        self.tool = Tool::Selection;
+        self.refine_selection = !self.refine_selection;
+        self.selection_drag = None;
+    }
+
+    pub fn begin_selection_drag(&mut self, point: (f64,f64)) -> bool {
+        if !self.refine_selection {return false;}
+        let Some(rect) = self.selection else {return false;};
+        let (x,y,w,h) = rect;
+        let near = |a:(f64,f64)| (point.0-a.0).abs() <= 11.0 && (point.1-a.1).abs() <= 11.0;
+        let handle = if near((x,y)) { Some(SelectionHandle::TopLeft) }
+        else if near((x+w,y)) { Some(SelectionHandle::TopRight) }
+        else if near((x,y+h)) { Some(SelectionHandle::BottomLeft) }
+        else if near((x+w,y+h)) { Some(SelectionHandle::BottomRight) }
+        else if point.0>=x && point.0<=x+w && point.1>=y && point.1<=y+h {Some(SelectionHandle::Move)}
+        else {None};
+        if let Some(handle) = handle {
+            self.selection_drag = Some(SelectionDrag {handle,start:point,original:rect});
+            return true;
+        }
+        false
+    }
+
+    pub fn update_selection_drag(&mut self, point:(f64,f64)) {
+        let Some(drag) = self.selection_drag else {return;};
+        let (x,y,w,h) = drag.original;
+        if drag.handle == SelectionHandle::Move {
+            self.selection = Some((x+point.0-drag.start.0,y+point.1-drag.start.1,w,h));
+            return;
+        }
+        let anchor = match drag.handle {
+            SelectionHandle::TopLeft => (x+w,y+h),
+            SelectionHandle::TopRight => (x,y+h),
+            SelectionHandle::BottomLeft => (x+w,y),
+            SelectionHandle::BottomRight => (x,y),
+            SelectionHandle::Move => unreachable!(),
+        };
+        let end = (if (point.0-anchor.0).abs() < 4.0 {anchor.0+4.0} else {point.0},
+                   if (point.1-anchor.1).abs() < 4.0 {anchor.1+4.0} else {point.1});
+        self.selection = Some(Self::normalize(anchor,end));
+    }
+
     /// Global-space top-left corner of the palette. It starts centered along
     /// the top edge of the active monitor; dragging stores an offset relative
     /// to that centered position.
@@ -393,11 +657,51 @@ impl AppState {
         let mon_idx = self.active_monitor.unwrap_or(0);
         let mon = &self.monitors[mon_idx];
         let centered_x =
-            mon.x as f64 + ((mon.logical_width() - crate::toolbar::palette_width()) / 2.0).max(0.0);
+            mon.x as f64 + ((mon.logical_width() - crate::toolbar::buttons_width(self.current_palette())) / 2.0).max(0.0);
         (
             centered_x + self.palette_offset.0,
             mon.y as f64 + self.palette_offset.1,
         )
+    }
+
+    pub fn current_palette(&self) -> &[ToolbarButton] {
+        if self.mode == SessionMode::Recording {
+            &self.recording_buttons
+        } else if self.mode == SessionMode::Scrolling {
+            &[] // Selecting a scrolling region needs no annotation toolbar.
+        } else {
+            &self.palette_buttons
+        }
+    }
+
+    pub fn submenu_buttons(&self) -> Option<&[ToolbarButton]> {
+        match (self.mode, self.open_menu?) {
+            (SessionMode::Recording, crate::toolbar::ToolbarMenu::Recording) => Some(&self.recording_options_buttons),
+            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Drawing) => Some(&self.drawing_buttons),
+            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Effects) => Some(&self.effect_buttons),
+            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::Colors) => Some(&self.swatch_buttons),
+            (SessionMode::Screenshot | SessionMode::Ocr, crate::toolbar::ToolbarMenu::More) => Some(&self.more_buttons),
+            _ => None,
+        }
+    }
+
+    /// Secondary controls appear BELOW the primary toolbar, which does not
+    /// move when a menu opens. Clamp the submenu to the current monitor.
+    pub fn submenu_anchor(&self) -> Option<(f64, f64)> {
+        let buttons = self.submenu_buttons()?;
+        let main = self.palette_anchor();
+        let main_width = crate::toolbar::buttons_width(self.current_palette());
+        let submenu_width = crate::toolbar::buttons_width(buttons);
+        let monitor = self.monitors.get(self.active_monitor.unwrap_or(0))?;
+        let left = monitor.x as f64 + 8.0;
+        let right = (monitor.x as f64 + monitor.logical_width() - submenu_width - 8.0).max(left);
+        let below = main.1 + 54.0;
+        let bottom = monitor.y as f64 + monitor.logical_height() - 8.0;
+        // Extra room keeps a tooltip beneath an upward-opening tray
+        // from overlapping the primary toolbar.
+        let above = (main.1 - 92.0).max(monitor.y as f64 + 8.0);
+        let y = if below + 48.0 > bottom { above } else { below };
+        Some(((main.0 + (main_width - submenu_width) * 0.5).clamp(left, right), y))
     }
 
     pub fn color_format_anchor(&self) -> (f64, f64) {
@@ -410,20 +714,205 @@ impl AppState {
         )
     }
 
+    /// Get the monitor containing a global logical pointer position. This is
+    /// intentionally independent of the window that reports the event: during
+    /// a drag Wayland/GTK may continue delivering motion to the origin surface.
+    pub fn monitor_at(&self, point: (f64, f64)) -> Option<usize> {
+        self.monitors.iter().position(|mon| {
+            point.0 >= mon.x as f64 && point.0 < mon.x as f64 + mon.logical_width()
+                && point.1 >= mon.y as f64 && point.1 < mon.y as f64 + mon.logical_height()
+        })
+    }
+
+    /// Update active monitor based on the actual pointer coordinates.
+    pub fn track_pointer_monitor(&mut self, point: (f64, f64)) -> bool {
+        let Some(monitor) = self.monitor_at(point) else { return false; };
+        if self.active_monitor == Some(monitor) { return false; }
+        self.active_monitor = Some(monitor);
+        self.sync_implicit_monitor(monitor);
+        true
+    }
+
     pub fn redraw_all(&self) {
         for area in &self.redraw_areas {
             area.queue_draw();
         }
     }
 
+    /// The visible Copy/Save actions can export the active monitor even if
+    /// no region was drawn. Annotation tools use the same default canvas.
+    pub fn ensure_monitor_selection(&mut self) {
+        if self.selection.is_none() {
+            if let Some(mon) = self.monitors.get(self.active_monitor.unwrap_or(0)) {
+                self.selection = Some((
+                    mon.x as f64, mon.y as f64,
+                    mon.logical_width(), mon.logical_height(),
+                ));
+                self.implicit_selection = true;
+            }
+        }
+    }
+
+    /// Follow the pointer across monitors only while the selection is an
+    /// implicit annotation canvas. A user-selected crop, a drag in progress,
+    /// or existing annotations must never be moved automatically.
+    pub fn sync_implicit_monitor(&mut self, monitor_index: usize) {
+        if !self.implicit_selection
+            || self.pointer_down
+            || self.selection_drag.is_some()
+            || self.annotation_drag.is_some()
+            || self.pending_text_pos.is_some()
+            || !self.annotations.is_empty()
+        {
+            return;
+        }
+        if let Some(mon) = self.monitors.get(monitor_index) {
+            self.selection = Some((
+                mon.x as f64,
+                mon.y as f64,
+                mon.logical_width(),
+                mon.logical_height(),
+            ));
+        }
+    }
+
     pub fn set_tool(&mut self, tool: Tool) {
+        // OCR is a capture action, not an annotation editing mode.
+        // Switching to a drawing tool returns to normal screenshot export.
+        if tool != Tool::Selection && self.mode == SessionMode::Ocr {
+            self.mode = SessionMode::Screenshot;
+        }
+        if tool == Tool::Selection && self.implicit_selection {
+            self.selection = None;
+            self.implicit_selection = false;
+        }
         self.tool = tool;
-        if self
+        self.open_menu = None;
+        // Quick region capture still finishes immediately. Choosing an
+        // annotation tool instead establishes a full-monitor working area,
+        // so Enter can actually export the image being edited.
+        if matches!(self.mode, SessionMode::Screenshot | SessionMode::Ocr) && tool != Tool::Selection {
+            self.ensure_monitor_selection();
+        }
+        if tool != Tool::Edit && self
             .selected_annotation
             .and_then(|index| self.annotations.get(index))
             .is_some_and(|annotation| annotation.tool() != tool)
         {
             self.selected_annotation = None;
+        }
+    }
+
+    fn snapshot(&self) -> AnnotationHistory {
+        AnnotationHistory {
+            annotations: self.annotations.clone(),
+            selected_annotation: self.selected_annotation,
+        }
+    }
+
+    fn push_history(&mut self, before: AnnotationHistory) {
+        if self.undo_stack.len() == HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool { !self.undo_stack.is_empty() }
+    pub fn can_redo(&self) -> bool { !self.redo_stack.is_empty() }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(before) = self.undo_stack.pop() else { return false; };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.annotations = before.annotations;
+        self.selected_annotation = before.selected_annotation;
+        self.annotation_drag = None;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(after) = self.redo_stack.pop() else { return false; };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.annotations = after.annotations;
+        self.selected_annotation = after.selected_annotation;
+        self.annotation_drag = None;
+        true
+    }
+
+    pub fn add_annotation(&mut self, annotation: Annotation) {
+        let before = self.snapshot();
+        self.annotations.push(annotation);
+        self.select_last_annotation();
+        self.push_history(before);
+    }
+
+    pub fn clear_annotations(&mut self) {
+        if !self.annotations.is_empty() {
+            let before = self.snapshot();
+            self.annotations.clear();
+            self.selected_annotation = None;
+            self.annotation_drag = None;
+            self.push_history(before);
+        }
+    }
+
+    /// Changes the current drawing color and (if editing) the selected item's color.
+    pub fn set_annotation_color(&mut self, color: (f64, f64, f64)) {
+        self.current_color = color;
+        let Some(index) = self.selected_annotation else { return; };
+        let Some(annotation) = self.annotations.get(index) else { return; };
+        let old = match annotation {
+            Annotation::Rectangle { color, .. } | Annotation::Arrow { color, .. }
+            | Annotation::Text { color, .. } | Annotation::Step { color, .. } => *color,
+            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => return,
+        };
+        if old == color { return; }
+        let before = self.snapshot();
+        match &mut self.annotations[index] {
+            Annotation::Rectangle { color: value, .. } | Annotation::Arrow { color: value, .. }
+            | Annotation::Text { color: value, .. } | Annotation::Step { color: value, .. } => *value = color,
+            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => {}
+        }
+        self.push_history(before);
+    }
+
+    pub fn begin_text_edit_at(&mut self, point: (f64, f64)) -> bool {
+        let Some((index, annotation)) = self.annotations.iter().enumerate().rev()
+            .find(|(_, annotation)| matches!(annotation, Annotation::Text { .. }) && annotation.hit_test(point))
+        else { return false; };
+        let Annotation::Text { pos, text, color } = annotation else { return false; };
+        self.pending_text_pos = Some(*pos);
+        self.pending_text_buffer = text.clone();
+        self.pending_text_edit = Some(index);
+        self.current_color = *color;
+        self.selected_annotation = Some(index);
+        self.annotation_drag = None;
+        true
+    }
+
+    pub fn finish_text_entry(&mut self) {
+        let text = std::mem::take(&mut self.pending_text_buffer);
+        let pos = self.pending_text_pos.take();
+        if let Some(index) = self.pending_text_edit.take() {
+            if let Some(Annotation::Text { text: old_text, .. }) = self.annotations.get(index) {
+                if *old_text != text {
+                    let before = self.snapshot();
+                    if text.is_empty() {
+                        self.annotations.remove(index);
+                        self.selected_annotation = None;
+                        self.renumber_steps();
+                    } else if let Some(Annotation::Text { text: value, .. }) = self.annotations.get_mut(index) {
+                        *value = text;
+                    }
+                    self.push_history(before);
+                }
+            }
+        } else if let Some(pos) = pos {
+            if !text.is_empty() {
+                self.add_annotation(Annotation::Text { pos, text, color: self.current_color });
+            }
         }
     }
 
@@ -465,43 +954,58 @@ impl AppState {
         self.selection_zoom != old
     }
 
-    /// Starts moving the top-most annotation under `point`, but only when it
-    /// belongs to the currently active tool.
+    /// Starts editing any annotation with the Edit tool, or an annotation
+    /// matching the active drawing tool (backwards compatible). Handles take
+    /// priority over body hits so clicking corners always resizes.
     pub fn begin_annotation_drag(&mut self, point: (f64, f64)) -> bool {
-        let Some(index) = self
-            .annotations
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, annotation)| annotation.tool() == self.tool && annotation.hit_test(point))
+        if let Some(index) = self.selected_annotation {
+            if let Some(annotation) = self.annotations.get(index) {
+                if self.tool == Tool::Edit || annotation.tool() == self.tool {
+                    if let Some((handle, _)) = annotation.handles().into_iter()
+                        .find(|(_, pos)| (pos.0 - point.0).abs() <= 9.0 && (pos.1 - point.1).abs() <= 9.0)
+                    {
+                        self.annotation_drag = Some(AnnotationDrag {
+                            index, pointer_start: point, original: annotation.clone(), handle: Some(handle),
+                        });
+                        return true;
+                    }
+                }
+            }
+        }
+        let Some(index) = self.annotations.iter().enumerate().rev()
+            .find(|(_, annotation)| (self.tool == Tool::Edit || annotation.tool() == self.tool)
+                && annotation.hit_test(point))
             .map(|(index, _)| index)
         else {
             self.selected_annotation = None;
             return false;
         };
-
         self.selected_annotation = Some(index);
         self.annotation_drag = Some(AnnotationDrag {
-            index,
-            pointer_start: point,
-            original: self.annotations[index].clone(),
+            index, pointer_start: point, original: self.annotations[index].clone(), handle: None,
         });
         true
     }
 
     pub fn update_annotation_drag(&mut self, point: (f64, f64)) {
-        let Some(drag) = &self.annotation_drag else {
-            return;
-        };
-        let dx = point.0 - drag.pointer_start.0;
-        let dy = point.1 - drag.pointer_start.1;
+        let Some(drag) = &self.annotation_drag else { return; };
         if let Some(annotation) = self.annotations.get_mut(drag.index) {
-            *annotation = drag.original.translated(dx, dy);
+            *annotation = if let Some(handle) = drag.handle {
+                drag.original.resized(handle, point)
+            } else {
+                drag.original.translated(point.0 - drag.pointer_start.0, point.1 - drag.pointer_start.1)
+            };
         }
     }
 
     pub fn finish_annotation_drag(&mut self) {
-        self.annotation_drag = None;
+        if let Some(drag) = self.annotation_drag.take() {
+            if self.annotations.get(drag.index).is_some_and(|ann| ann != &drag.original) {
+                let mut before = self.snapshot();
+                before.annotations[drag.index] = drag.original;
+                self.push_history(before);
+            }
+        }
     }
 
     pub fn select_last_annotation(&mut self) {
@@ -515,24 +1019,26 @@ impl AppState {
             .filter(|annotation| matches!(annotation, Annotation::Step { .. }))
             .count()
             + 1;
-        self.annotations.push(Annotation::Step {
+        self.add_annotation(Annotation::Step {
             pos,
             number,
             color: self.current_color,
         });
-        self.select_last_annotation();
     }
 
     pub fn delete_selected_annotation(&mut self) -> bool {
-        let Some(index) = self.selected_annotation.take() else {
+        let Some(index) = self.selected_annotation else {
             return false;
         };
         if index >= self.annotations.len() {
             return false;
         }
+        let before = self.snapshot();
+        self.selected_annotation = None;
         self.annotations.remove(index);
         self.annotation_drag = None;
         self.renumber_steps();
+        self.push_history(before);
         true
     }
 
@@ -555,7 +1061,8 @@ impl AppState {
             || self.drag_current.is_some()
             || self.pending_text_pos.is_some()
             || self.dragging_palette
-            || self.annotation_drag.is_some();
+            || self.annotation_drag.is_some()
+            || self.selection_drag.is_some();
         if !pending {
             return false;
         }
@@ -568,6 +1075,7 @@ impl AppState {
                 *annotation = drag.original;
             }
         }
+        if let Some(drag) = self.selection_drag.take() { self.selection = Some(drag.original); }
         if self.pointer_down && self.tool == Tool::Selection {
             self.selection = None;
         }
@@ -577,6 +1085,7 @@ impl AppState {
         self.dragging_palette = false;
         self.palette_drag_anchor = None;
         self.pending_text_pos = None;
+        self.pending_text_edit = None;
         self.pending_text_buffer.clear();
         true
     }
@@ -588,6 +1097,330 @@ mod tests {
         Annotation, AppState, ColorFormat, Monitor, Tool, MAX_SELECTION_ZOOM, MIN_SELECTION_ZOOM,
     };
     use image::RgbaImage;
+
+    fn editor_state() -> AppState {
+        AppState::new(
+            vec![Monitor { name: "main".into(), x: 0, y: 0, width: 200,
+                height: 200, scale: 1.0, transform: 0 }],
+            RgbaImage::new(200, 200),
+        )
+    }
+
+    #[test]
+    fn detected_window_is_only_available_while_shift_is_held() {
+        let mut st = editor_state();
+        st.visible_windows.push(crate::windows::WindowCandidate {
+            rect: (10.0, 20.0, 150.0, 100.0),
+            title: "Editor".into(),
+        });
+        st.last_global_pos = (42.0, 51.0);
+        assert!(st.hovered_window().is_none());
+        st.window_snap_modifier = true;
+        assert_eq!(st.hovered_window().unwrap().title, "Editor");
+        st.pointer_down = true;
+        assert!(st.hovered_window().is_none());
+        st.pointer_down = false;
+        st.window_snap_modifier = false;
+        assert!(st.hovered_window().is_none());
+    }
+
+    #[test]
+    fn pin_without_selection_arms_a_capture_instead_of_doing_nothing() {
+        let mut st = editor_state();
+        assert!(st.selection.is_none());
+        st.arm_pin_capture();
+        assert_eq!(st.tool, Tool::Selection);
+        assert!(st.pin_on_capture);
+        assert!(st.selection.is_none());
+    }
+
+    #[test]
+    fn export_without_crop_defaults_to_active_monitor() {
+        let mut state = editor_state();
+        assert_eq!(state.selection, None);
+        state.ensure_monitor_selection();
+        assert_eq!(state.selection, Some((0.0, 0.0, 200.0, 200.0)));
+        state.selection = Some((15.0, 20.0, 40.0, 50.0));
+        state.ensure_monitor_selection();
+        assert_eq!(state.selection, Some((15.0, 20.0, 40.0, 50.0)));
+    }
+
+    #[test]
+    fn cross_monitor_pointer_motion_updates_active_display_during_drag() {
+        let monitors = vec![
+            Monitor { name: "left".into(), x: 0, y: 0, width: 200, height: 100, scale: 1.0, transform: 0 },
+            Monitor { name: "right".into(), x: 200, y: 0, width: 300, height: 100, scale: 1.0, transform: 0 },
+        ];
+        let mut state = AppState::new(monitors, RgbaImage::new(500, 100));
+        state.active_monitor = Some(0);
+        state.pointer_down = true;
+        assert!(state.track_pointer_monitor((230.0, 45.0)));
+        assert_eq!(state.active_monitor, Some(1));
+        assert!(!state.track_pointer_monitor((240.0, 45.0)));
+        assert!(state.track_pointer_monitor((180.0, 45.0)));
+        assert_eq!(state.active_monitor, Some(0));
+        assert!(!state.track_pointer_monitor((800.0, 45.0)));
+    }
+
+    #[test]
+    fn implicit_selection_moves_to_the_active_monitor_without_dimming_a_crop() {
+        let monitors = vec![
+            Monitor { name: "left".into(), x: 0, y: 0, width: 200, height: 100, scale: 1.0, transform: 0 },
+            Monitor { name: "right".into(), x: 200, y: 0, width: 300, height: 100, scale: 1.0, transform: 0 },
+        ];
+        let mut state = AppState::new(monitors, RgbaImage::new(500, 100));
+        state.active_monitor = Some(0);
+        state.set_tool(Tool::Text);
+        assert!(state.implicit_selection);
+        assert_eq!(state.selection, Some((0.0, 0.0, 200.0, 100.0)));
+        state.sync_implicit_monitor(1);
+        assert_eq!(state.selection, Some((200.0, 0.0, 300.0, 100.0)));
+        // Once annotations exist the chosen capture region must not silently move.
+        state.add_step((240.0, 30.0));
+        state.sync_implicit_monitor(0);
+        assert_eq!(state.selection, Some((200.0, 0.0, 300.0, 100.0)));
+        // Returning to selection starts a deliberate region selection.
+        state.set_tool(Tool::Selection);
+        assert!(!state.implicit_selection);
+        assert_eq!(state.selection, None);
+    }
+
+    #[test]
+    fn explicit_crop_is_not_moved_when_pointer_enters_another_monitor() {
+        let monitors = vec![
+            Monitor { name: "left".into(), x: 0, y: 0, width: 200, height: 100, scale: 1.0, transform: 0 },
+            Monitor { name: "right".into(), x: 200, y: 0, width: 300, height: 100, scale: 1.0, transform: 0 },
+        ];
+        let mut state = AppState::new(monitors, RgbaImage::new(500, 100));
+        state.selection = Some((18.0, 22.0, 75.0, 48.0));
+        state.sync_implicit_monitor(1);
+        assert_eq!(state.selection, Some((18.0, 22.0, 75.0, 48.0)));
+    }
+
+    #[test]
+    fn implicit_canvas_does_not_move_during_drag() {
+        let monitors = vec![
+            Monitor { name: "left".into(), x: 0, y: 0, width: 200, height: 100, scale: 1.0, transform: 0 },
+            Monitor { name: "right".into(), x: 200, y: 0, width: 300, height: 100, scale: 1.0, transform: 0 },
+        ];
+        let mut state = AppState::new(monitors, RgbaImage::new(500, 100));
+        state.set_tool(Tool::Text);
+        state.pointer_down = true;
+        state.sync_implicit_monitor(1);
+        assert_eq!(state.selection, Some((0.0, 0.0, 200.0, 100.0)));
+    }
+
+    #[test]
+    fn output_modes_parse_and_choose_only_redundant_action() {
+        use super::OutputMode;
+        for (name, mode, override_action) in [
+            ("save", OutputMode::Save, Some("copy")),
+            ("clipboard", OutputMode::Clipboard, Some("save")),
+            ("both", OutputMode::Both, None),
+        ] {
+            assert_eq!(OutputMode::from_arg(name), Some(mode));
+            assert_eq!(mode.as_arg(), name);
+            assert_eq!(mode.override_action(), override_action);
+        }
+        assert_eq!(OutputMode::from_arg("invalid"), None);
+    }
+
+    #[test]
+    fn clipboard_only_session_cannot_accidentally_default_to_both() {
+        let state = AppState::new_with_options(
+            vec![Monitor { name: "main".into(), x: 0, y: 0, width: 10, height: 10, scale: 1.0, transform: 0 }],
+            RgbaImage::new(10, 10), super::SessionMode::Screenshot, false,
+        );
+        assert_eq!(state.output_mode, super::OutputMode::Clipboard);
+    }
+
+    #[test]
+    fn submenu_visibility_follows_mode_and_tool_changes() {
+        use crate::toolbar::ToolbarMenu;
+        let mut state = editor_state();
+        assert!(state.submenu_buttons().is_none());
+        state.open_menu = Some(ToolbarMenu::Drawing);
+        assert!(state.submenu_buttons().unwrap().iter().any(|b| b.id == "rect"));
+        state.set_tool(Tool::Arrow);
+        assert!(state.open_menu.is_none());
+        state.open_menu = Some(ToolbarMenu::Drawing);
+        state.mode = super::SessionMode::Recording;
+        assert!(state.submenu_buttons().is_none());
+        state.open_menu = Some(ToolbarMenu::Recording);
+        assert!(state.submenu_buttons().unwrap().iter().any(|b| b.id == "rec-codec"));
+    }
+
+    #[test]
+    fn submenu_tracks_toolbar_and_flips_above_at_bottom_edge() {
+        use crate::toolbar::ToolbarMenu;
+        let mut state = editor_state();
+        state.monitors[0].width = 1280;
+        state.monitors[0].height = 720;
+        state.open_menu = Some(ToolbarMenu::Drawing);
+        let main = state.palette_anchor();
+        let sub = state.submenu_anchor().unwrap();
+        assert!(sub.1 > main.1);
+        state.palette_offset.1 = 630.0;
+        let main = state.palette_anchor();
+        let sub = state.submenu_anchor().unwrap();
+        assert!(sub.1 < main.1);
+        assert!(sub.0 >= 8.0);
+    }
+
+    #[test]
+    fn redaction_moves_resizes_and_undoes_like_other_regions() {
+        let mut state = editor_state();
+        let first = Annotation::Redact { rect: (20.0, 20.0, 50.0, 30.0) };
+        state.add_annotation(first.clone());
+        state.set_tool(Tool::Edit);
+        assert!(state.begin_annotation_drag((20.0, 20.0)));
+        state.update_annotation_drag((10.0, 12.0));
+        state.finish_annotation_drag();
+        assert_eq!(state.annotations[0], Annotation::Redact { rect: (10.0, 12.0, 60.0, 38.0) });
+        assert!(state.undo());
+        assert_eq!(state.annotations[0], first);
+    }
+
+    #[test]
+    fn selection_refinement_moves_resizes_and_cancels_without_export() {
+        let mut state = editor_state();
+        state.selection = Some((10.0,20.0,80.0,40.0));
+        state.toggle_refinement();
+        assert!(state.refine_selection);
+        assert!(state.begin_selection_drag((25.0,30.0)));
+        state.update_selection_drag((35.0,45.0));
+        assert_eq!(state.selection,Some((20.0,35.0,80.0,40.0)));
+        assert!(state.cancel_pending_operation());
+        assert_eq!(state.selection,Some((10.0,20.0,80.0,40.0)));
+        assert!(state.begin_selection_drag((90.0,60.0)));
+        state.update_selection_drag((120.0,90.0));
+        assert_eq!(state.selection,Some((10.0,20.0,110.0,70.0)));
+        state.selection_drag = None;
+        assert!(!state.begin_selection_drag((190.0,190.0)));
+    }
+
+    #[test]
+    fn history_tracks_creation_move_resize_color_and_delete() {
+        let mut state = editor_state();
+        let red = (1.0, 0.0, 0.0);
+        let blue = (0.0, 0.0, 1.0);
+        let rect = Annotation::Rectangle { rect: (10.0, 20.0, 40.0, 30.0), color: red };
+        state.add_annotation(rect.clone());
+        state.set_tool(Tool::Edit);
+        assert!(state.begin_annotation_drag((25.0, 35.0)));
+        state.update_annotation_drag((35.0, 40.0));
+        state.finish_annotation_drag();
+        let moved = Annotation::Rectangle { rect: (20.0, 25.0, 40.0, 30.0), color: red };
+        assert_eq!(state.annotations, vec![moved.clone()]);
+        assert!(state.begin_annotation_drag((60.0, 55.0)));
+        state.update_annotation_drag((80.0, 75.0));
+        state.finish_annotation_drag();
+        let resized = Annotation::Rectangle { rect: (20.0, 25.0, 60.0, 50.0), color: red };
+        assert_eq!(state.annotations, vec![resized.clone()]);
+        state.set_annotation_color(blue);
+        state.delete_selected_annotation();
+        assert!(state.annotations.is_empty());
+        assert!(state.undo()); // delete
+        assert_eq!(state.annotations.len(), 1);
+        assert!(state.undo()); // recolor
+        assert_eq!(state.annotations, vec![resized]);
+        assert!(state.undo()); // resize
+        assert_eq!(state.annotations, vec![moved]);
+        assert!(state.undo()); // move
+        assert_eq!(state.annotations, vec![rect]);
+        assert!(state.undo()); // create
+        assert!(state.annotations.is_empty());
+        assert!(!state.undo());
+        for _ in 0..5 { assert!(state.redo()); }
+        assert!(state.annotations.is_empty());
+        assert!(!state.redo());
+    }
+
+    #[test]
+    fn cancelled_drag_and_click_without_movement_do_not_create_history() {
+        let mut state = editor_state();
+        let original = Annotation::Arrow {
+            from: (20.0, 20.0), to: (90.0, 90.0), color: (1.0, 0.0, 0.0),
+        };
+        state.add_annotation(original.clone());
+        state.set_tool(Tool::Edit);
+        assert!(state.begin_annotation_drag((20.0, 20.0)));
+        state.update_annotation_drag((50.0, 60.0));
+        assert!(state.cancel_pending_operation());
+        assert_eq!(state.annotations, vec![original.clone()]);
+        assert!(state.begin_annotation_drag((20.0, 20.0)));
+        state.finish_annotation_drag();
+        assert!(state.undo());
+        assert!(state.annotations.is_empty());
+        assert!(!state.undo());
+    }
+
+    #[test]
+    fn editing_text_is_undoable_and_escape_does_not_change_it() {
+        let mut state = editor_state();
+        let text = Annotation::Text {
+            pos: (12.0, 15.0), text: "hello".into(), color: (1.0, 1.0, 1.0),
+        };
+        state.add_annotation(text.clone());
+        state.set_tool(Tool::Edit);
+        assert!(state.begin_text_edit_at((20.0, 20.0)));
+        assert_eq!(state.pending_text_buffer, "hello");
+        state.pending_text_buffer = "world".into();
+        state.finish_text_entry();
+        assert!(matches!(&state.annotations[0], Annotation::Text { text, .. } if text == "world"));
+        assert!(state.undo());
+        assert_eq!(state.annotations, vec![text]);
+        assert!(state.redo());
+        assert!(state.begin_text_edit_at((20.0, 20.0)));
+        state.pending_text_buffer.clear();
+        state.pending_text_pos = None;
+        state.pending_text_edit = None;
+        assert_eq!(state.annotations.len(), 1);
+    }
+
+    #[test]
+    fn resize_handles_support_pixelation_and_arrow_endpoints() {
+        let mut state = editor_state();
+        state.add_annotation(Annotation::Blur { rect: (10.0, 20.0, 40.0, 30.0) });
+        state.set_tool(Tool::Edit);
+        assert!(state.begin_annotation_drag((10.0, 20.0)));
+        state.update_annotation_drag((5.0, 8.0));
+        state.finish_annotation_drag();
+        assert_eq!(state.annotations[0], Annotation::Blur { rect: (5.0, 8.0, 45.0, 42.0) });
+        assert!(state.undo());
+        assert_eq!(state.annotations[0], Annotation::Blur { rect: (10.0, 20.0, 40.0, 30.0) });
+
+        let color = (0.3, 0.7, 0.9);
+        state.add_annotation(Annotation::Arrow { from: (10.0, 90.0), to: (90.0, 20.0), color });
+        assert!(state.begin_annotation_drag((90.0, 20.0)));
+        state.update_annotation_drag((100.0, 35.0));
+        state.finish_annotation_drag();
+        assert_eq!(state.annotations[1], Annotation::Arrow {
+            from: (10.0, 90.0), to: (100.0, 35.0), color,
+        });
+    }
+
+    #[test]
+    fn annotation_mode_creates_a_full_monitor_editing_area() {
+        let mut state = editor_state();
+        assert_eq!(state.selection, None);
+        state.set_tool(Tool::Edit);
+        assert_eq!(state.selection, Some((0.0, 0.0, 200.0, 200.0)));
+        state.selection = Some((10.0, 20.0, 30.0, 40.0));
+        state.set_tool(Tool::Rectangle);
+        assert_eq!(state.selection, Some((10.0, 20.0, 30.0, 40.0)));
+    }
+
+    #[test]
+    fn new_annotation_invalidates_redo_history() {
+        let mut state = editor_state();
+        state.add_step((15.0, 15.0));
+        assert!(state.undo());
+        assert!(state.can_redo());
+        state.add_step((25.0, 25.0));
+        assert!(!state.can_redo());
+        assert!(state.can_undo());
+    }
 
     #[test]
     fn rotated_monitor_uses_post_transform_logical_dimensions() {

@@ -16,27 +16,9 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
-        gtk4WaylandBase = pkgs.gtk4.override {
-          broadwaySupport = false;
-          cupsSupport = false;
-          trackerSupport = false;
-          vulkanSupport = false;
-          x11Support = false;
-        };
-        gtk4Wayland = gtk4WaylandBase.overrideAttrs (old: {
-          buildInputs =
-            builtins.filter (
-              input:
-              input != pkgs.gst_all_1.gst-plugins-base
-              && input != pkgs.gst_all_1.gst-plugins-bad
-              && pkgs.lib.getName input != "libepoxy"
-            ) old.buildInputs
-            ++ [
-              pkgs.libdrm
-              pkgs.libepoxy
-            ];
-          mesonFlags = old.mesonFlags ++ [ "-Dmedia-gstreamer=disabled" ];
-        });
+        # GTK MediaFile playback requires GTK's GStreamer backend. Previous
+        # builds disabled it, making a native review window impossible.
+        gtk4Wayland = pkgs.gtk4;
         gtk4LayerShellWayland = pkgs.gtk4-layer-shell.override {
           gtk4 = gtk4Wayland;
         };
@@ -73,6 +55,13 @@
             # runtime tools this project shells out to
             wl-clipboard
             libnotify
+            wf-recorder
+            ffmpeg
+            pulseaudio # provides pactl for source selection
+            gst_all_1.gst-plugins-base
+            gst_all_1.gst-plugins-good
+            gst_all_1.gst-plugins-bad
+            gst_all_1.gst-libav
           ];
 
           # helps pkg-config / bindgen find headers for gtk4-layer-shell-sys
@@ -85,7 +74,7 @@
 
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "jushot-rs";
-          version = "0.1.0";
+          version = "1.0.0-rc.16";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = with pkgs; [
@@ -102,11 +91,31 @@
             pkgs.libgbm
             pkgs.wayland
           ];
+          preBuild = ''
+            mkdir -p ocr-models
+            cp ${pkgs.fetchurl {
+              url = "https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.rten";
+              hash = "sha256-8Vz7Vr0CxL9HiiA0OYZQSh8B4WZcKzoK1mNA8FSxtco=";
+            }} ocr-models/text-detection.rten
+            cp ${pkgs.fetchurl {
+              url = "https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.rten";
+              hash = "sha256-5ISGbUzOQDF1vY0AsSj+sIq0LiCN4w5CzZiJ2PFzWm4=";
+            }} ocr-models/text-recognition.rten
+          '';
           preFixup = ''
             gappsWrapperArgs+=(
               --prefix PATH : ${pkgs.lib.makeBinPath [
                 pkgs.wl-clipboard
                 pkgs.libnotify
+                pkgs.wf-recorder
+                pkgs.ffmpeg
+                pkgs.pulseaudio
+              ]}
+              --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" [
+                pkgs.gst_all_1.gst-plugins-base
+                pkgs.gst_all_1.gst-plugins-good
+                pkgs.gst_all_1.gst-plugins-bad
+                pkgs.gst_all_1.gst-libav
               ]}
               --set FONTCONFIG_FILE ${bundledFontsConf}
             )

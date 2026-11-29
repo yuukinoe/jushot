@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use libwayshot::output::OutputInfo;
 use libwayshot::WayshotConnection;
 use memmap2::Mmap;
@@ -182,6 +182,9 @@ fn ensure_supported_format(format: wl_shm::Format) -> Result<()> {
 }
 
 fn rgba_from_shm(bytes: &[u8], format: FrameFormat) -> Result<RgbaImage> {
+    if format.width == 0 || format.height == 0 {
+        bail!("compositor returned an empty screencopy buffer");
+    }
     let row_bytes = format.width as usize * 4;
     if (format.stride as usize) < row_bytes
         || bytes.len() < format.stride as usize * format.height as usize
@@ -189,21 +192,38 @@ fn rgba_from_shm(bytes: &[u8], format: FrameFormat) -> Result<RgbaImage> {
         bail!("invalid screencopy stride or buffer length");
     }
 
-    let mut image = RgbaImage::new(format.width, format.height);
-    for y in 0..format.height as usize {
-        let source = &bytes[y * format.stride as usize..y * format.stride as usize + row_bytes];
-        for (x, pixel) in source.chunks_exact(4).enumerate() {
-            let rgba = match format.format {
-                wl_shm::Format::Xrgb8888 => [pixel[2], pixel[1], pixel[0], 255],
-                wl_shm::Format::Argb8888 => [pixel[2], pixel[1], pixel[0], pixel[3]],
-                wl_shm::Format::Xbgr8888 => [pixel[0], pixel[1], pixel[2], 255],
-                wl_shm::Format::Abgr8888 => [pixel[0], pixel[1], pixel[2], pixel[3]],
-                _ => unreachable!("format validated before conversion"),
-            };
-            image.put_pixel(x as u32, y as u32, Rgba(rgba));
+    // Process scanlines directly in the output buffer. ImageBuffer::put_pixel
+    // does bounds/index arithmetic per pixel and is expensive for 4K captures.
+    // The protocol's stride can include row padding; never copy that padding
+    // into the packed RGBA image.
+    let mut pixels = vec![0u8; row_bytes * format.height as usize];
+    for (y, target) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+        let start = y * format.stride as usize;
+        let source = &bytes[start..start + row_bytes];
+        match format.format {
+            wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => {
+                let opaque = format.format == wl_shm::Format::Xrgb8888;
+                for (out, input) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                    out[0] = input[2];
+                    out[1] = input[1];
+                    out[2] = input[0];
+                    out[3] = if opaque { 255 } else { input[3] };
+                }
+            }
+            wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
+                let opaque = format.format == wl_shm::Format::Xbgr8888;
+                target.copy_from_slice(source);
+                if opaque {
+                    for out in target.chunks_exact_mut(4) {
+                        out[3] = 255;
+                    }
+                }
+            }
+            _ => unreachable!("format validated before conversion"),
         }
     }
-    Ok(image)
+    RgbaImage::from_raw(format.width, format.height, pixels)
+        .context("failed to construct RGBA capture image")
 }
 
 fn transform_image(image: RgbaImage, transform: Transform) -> RgbaImage {
@@ -228,6 +248,22 @@ fn transform_image(image: RgbaImage, transform: Transform) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argb_and_abgr_conversion_preserves_alpha_and_channel_order() {
+        let argb = FrameFormat {
+            format: wl_shm::Format::Argb8888,
+            width: 1, height: 1, stride: 4,
+        };
+        assert_eq!(rgba_from_shm(&[30, 20, 10, 80], argb).unwrap().get_pixel(0, 0).0,
+            [10, 20, 30, 80]);
+        let abgr = FrameFormat { format: wl_shm::Format::Abgr8888, ..argb };
+        assert_eq!(rgba_from_shm(&[10, 20, 30, 80], abgr).unwrap().get_pixel(0, 0).0,
+            [10, 20, 30, 80]);
+        let xbgr = FrameFormat { format: wl_shm::Format::Xbgr8888, ..argb };
+        assert_eq!(rgba_from_shm(&[10, 20, 30, 0], xbgr).unwrap().get_pixel(0, 0).0,
+            [10, 20, 30, 255]);
+    }
 
     #[test]
     fn xrgb_conversion_honors_stride_and_forces_opaque_alpha() {
