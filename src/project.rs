@@ -13,6 +13,7 @@ const MAX_FILE: u64 = 160 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 80_000_000;
 const MAX_ANNOTATIONS: usize = 10_000;
 const MAX_TEXT: usize = 1_000_000;
+const MAX_FREEHAND_POINTS: usize = 1_000_000;
 
 pub struct Project {
     pub original: RgbaImage,
@@ -63,6 +64,13 @@ fn encode_annotation(buf: &mut Vec<u8>, ann: &Annotation) -> Result<()> {
             ensure!(*number <= u32::MAX as usize, "step number too large");
             buf.push(7); write_point(buf,*pos); buf.extend_from_slice(&(*number as u32).to_le_bytes()); write_color(buf,*color);
         }
+        Annotation::Freehand { points,color } => {
+            ensure!(points.len() <= MAX_FREEHAND_POINTS, "freehand stroke too long");
+            buf.push(8); write_color(buf,*color);
+            buf.extend_from_slice(&(points.len() as u32).to_le_bytes());
+            for point in points { write_point(buf,*point); }
+        }
+        Annotation::ScreenCopy { rect,source } => { buf.push(9); write_rect(buf,*rect); write_rect(buf,*source); }
     }
     Ok(())
 }
@@ -82,6 +90,14 @@ fn decode_annotation(input: &mut &[u8]) -> Result<Annotation> {
             Annotation::Text { pos, text: std::str::from_utf8(value).context("invalid project text UTF-8")?.to_owned(), color }
         }
         7 => Annotation::Step { pos: read_point(input)?, number: u32::from_le_bytes(read_exact::<4>(input)?) as usize, color: read_color(input)? },
+        8 => {
+            let color = read_color(input)?;
+            let len = u32::from_le_bytes(read_exact::<4>(input)?) as usize;
+            ensure!(len <= MAX_FREEHAND_POINTS && len * 16 <= input.len(), "invalid freehand stroke length");
+            let points = (0..len).map(|_| read_point(input)).collect::<Result<Vec<_>>>()?;
+            Annotation::Freehand { points, color }
+        }
+        9 => Annotation::ScreenCopy { rect: read_rect(input)?, source: read_rect(input)? },
         _ => bail!("unsupported annotation type"),
     })
 }
@@ -152,6 +168,8 @@ fn map_annotation(annotation: &Annotation, factor: f64, offset: (f64, f64)) -> A
         Annotation::Redact {rect:r} => Annotation::Redact {rect:rect(*r)},
         Annotation::Text {pos,text,color} => Annotation::Text {pos:point(*pos),text:text.clone(),color:*color},
         Annotation::Step {pos,number,color} => Annotation::Step {pos:point(*pos),number:*number,color:*color},
+        Annotation::Freehand {points,color} => Annotation::Freehand {points:points.iter().map(|p| point(*p)).collect(),color:*color},
+        Annotation::ScreenCopy {rect:r,source} => Annotation::ScreenCopy {rect:rect(*r),source:rect(*source)},
     }
 }
 
@@ -246,6 +264,8 @@ mod tests {
             Annotation::Redact {rect:(3.0,3.0,1.0,1.0)},
             Annotation::Text {pos:(1.0,1.0),text:"Zażółć 🦀".into(),color:(1.0,1.0,1.0)},
             Annotation::Step {pos:(1.0,1.0),number:4,color:(0.0,0.0,0.0)},
+            Annotation::Freehand {points:vec![(1.0,1.0),(2.5,3.0),(4.0,2.0)],color:(0.98,0.72,0.78)},
+            Annotation::ScreenCopy {rect:(6.0,6.0,3.0,2.0),source:(1.0,1.0,3.0,2.0)},
         ]};
         let decoded=decode(&encode(&project).unwrap()).unwrap();
         assert_eq!(decoded.original,project.original);

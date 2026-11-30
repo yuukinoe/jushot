@@ -169,6 +169,27 @@ pub(crate) fn bake_annotations_cairo(
         }
     }
 
+    // Screen copies paste original screenshot pixels above effects and below
+    // vector shapes, matching the live overlay.
+    for ann in annotations {
+        let Annotation::ScreenCopy { rect, source } = ann else { continue };
+        let Some(pixels) = crate::effects::crop_global(full_image, *source, scale, origin) else { continue };
+        let (dx, dy, dw, dh) = crate::effects::global_pixel_rect(*rect, scale, origin);
+        if dw <= 0 || dh <= 0 { continue; }
+        let pasted = if (dw as u32, dh as u32) == pixels.dimensions() {
+            pixels
+        } else {
+            image::imageops::resize(&pixels, dw as u32, dh as u32, image::imageops::FilterType::Triangle)
+        };
+        for (tx, ty, pixel) in pasted.enumerate_pixels() {
+            let dest_x = dx as i64 + tx as i64 - cx as i64;
+            let dest_y = dy as i64 + ty as i64 - cy as i64;
+            if dest_x >= 0 && dest_y >= 0 && dest_x < img.width() as i64 && dest_y < img.height() as i64 {
+                img.put_pixel(dest_x as u32, dest_y as u32, *pixel);
+            }
+        }
+    }
+
     let Ok(mut surface) = gtk::cairo::ImageSurface::create(
         gtk::cairo::Format::ARgb32,
         img.width() as i32,
@@ -460,6 +481,24 @@ mod tests {
         for y in 8..20 {for x in 8..20 {
             assert_eq!(img.get_pixel(x,y).0, [0,0,0,255]);
         }}
+    }
+
+    #[test]
+    fn screen_copy_pastes_source_pixels_and_freehand_is_drawn() {
+        let mut img = RgbaImage::from_fn(40, 40, |x, y| {
+            if x < 10 && y < 10 { Rgba([200, 10, 10, 255]) } else { Rgba([0, 0, 255, 255]) }
+        });
+        let original = img.clone();
+        let annotations = vec![
+            Annotation::ScreenCopy { rect: (20.0, 20.0, 10.0, 10.0), source: (0.0, 0.0, 10.0, 10.0) },
+            Annotation::Freehand { points: vec![(2.0, 35.0), (18.0, 35.0)], color: (0.0, 1.0, 0.0) },
+        ];
+        bake_annotations_cairo(&mut img, &original, &annotations, 1.0, (0.0, 0.0), 0, 0);
+        assert_eq!(img.get_pixel(25, 25).0, [200, 10, 10, 255]);
+        assert_eq!(img.get_pixel(5, 5).0, [200, 10, 10, 255], "source stays in place");
+        assert_eq!(img.get_pixel(35, 15).0, [0, 0, 255, 255]);
+        let stroke = img.get_pixel(10, 35).0;
+        assert!(stroke[1] > 200 && stroke[2] < 50, "freehand stroke rendered: {stroke:?}");
     }
 
     #[test]
