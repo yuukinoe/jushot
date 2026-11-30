@@ -25,6 +25,8 @@ thread_local! {
 pub struct EffectCache {
     keys: Vec<Annotation>,
     tiles: Vec<EffectTile>,
+    /// Screen copy pixels by source rectangle; the source never changes.
+    copies: Vec<(crate::state::GlobalRect, gtk::cairo::ImageSurface)>,
 }
 
 struct EffectTile {
@@ -37,6 +39,14 @@ fn make_effect_tile(st: &AppState, annotation: &Annotation) -> Option<EffectTile
     let (rect, kind) = crate::effects::effect_spec(annotation)?;
     let pixels = crate::effects::global_pixel_rect(rect, st.pixel_scale, st.pixel_origin);
     let (px, py, patch) = crate::effects::preview_patch(&st.full_image, pixels, kind)?;
+    Some(EffectTile {
+        image: rgba_surface(&patch)?,
+        x: (px as f64 + st.pixel_origin.0)/st.pixel_scale,
+        y: (py as f64 + st.pixel_origin.1)/st.pixel_scale,
+    })
+}
+
+fn rgba_surface(patch: &image::RgbaImage) -> Option<gtk::cairo::ImageSurface> {
     let mut surface = gtk::cairo::ImageSurface::create(
         gtk::cairo::Format::ARgb32, patch.width() as i32, patch.height() as i32,
     ).ok()?;
@@ -56,11 +66,34 @@ fn make_effect_tile(st: &AppState, annotation: &Annotation) -> Option<EffectTile
         }
     }
     surface.mark_dirty();
-    Some(EffectTile {
-        image: surface,
-        x: (px as f64 + st.pixel_origin.0)/st.pixel_scale,
-        y: (py as f64 + st.pixel_origin.1)/st.pixel_scale,
-    })
+    Some(surface)
+}
+
+/// Screen copies are drawn above raster effects and below vector shapes,
+/// in the same order the export uses.
+fn draw_screen_copies(cr: &Context, st: &AppState, mon: &crate::state::Monitor) {
+    let mut cache = st.effect_cache.borrow_mut();
+    for annotation in &st.annotations {
+        let Annotation::ScreenCopy { rect, source } = annotation else { continue };
+        if rect.2 <= 0.0 || rect.3 <= 0.0 { continue; }
+        let index = match cache.copies.iter().position(|(key, _)| key == source) {
+            Some(index) => index,
+            None => {
+                let Some(surface) = crate::effects::crop_global(&st.full_image, *source, st.pixel_scale, st.pixel_origin)
+                    .and_then(|pixels| rgba_surface(&pixels)) else { continue };
+                cache.copies.push((*source, surface));
+                cache.copies.len() - 1
+            }
+        };
+        let surface = &cache.copies[index].1;
+        let _ = cr.save();
+        cr.translate(rect.0 - mon.x as f64, rect.1 - mon.y as f64);
+        cr.scale(rect.2 / surface.width() as f64, rect.3 / surface.height() as f64);
+        if cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
+            let _ = cr.paint();
+        }
+        let _ = cr.restore();
+    }
 }
 
 fn draw_effects(cr: &Context, st: &AppState, mon: &crate::state::Monitor, selection: Option<crate::state::GlobalRect>) {
@@ -342,6 +375,11 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                         st.implicit_selection = false;
                         st.selection = Some(AppState::normalize(start, g));
                     }
+                    if st.tool == Tool::Freehand {
+                        let far_enough = st.freehand_points.last()
+                            .is_none_or(|last| (last.0 - g.0).hypot(last.1 - g.1) >= 1.5);
+                        if far_enough { st.freehand_points.push(g); }
+                    }
                     st.drag_current = Some(g);
                 }
             }
@@ -496,6 +534,7 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
             } else {
                 st.drag_start = Some(g);
                 st.pointer_down = true;
+                st.freehand_points = if st.tool == Tool::Freehand { vec![g] } else { Vec::new() };
             }
             if let Some(area) = area.upgrade() {
                 area.queue_draw();
@@ -596,6 +635,18 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                         if st.tool == Tool::Gaussian {st.add_annotation(Annotation::Gaussian {rect});}
                         else if st.tool == Tool::Redact {st.add_annotation(Annotation::Redact {rect});}
                         else {st.add_annotation(Annotation::Blur {rect});}
+                    }
+                }
+                Tool::Freehand => {
+                    let mut points = std::mem::take(&mut st.freehand_points);
+                    if points.last() != Some(&end) { points.push(end); }
+                    let color = st.current_color;
+                    st.add_annotation(Annotation::Freehand { points, color });
+                }
+                Tool::ScreenCopy => {
+                    if distance >= CLICK_THRESHOLD {
+                        let source = AppState::normalize(start, end);
+                        st.add_screen_copy(source);
                     }
                 }
                 Tool::Edit | Tool::Text => {}
@@ -699,6 +750,8 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
         "edit" => state.borrow_mut().set_tool(Tool::Edit),
         "rect" => state.borrow_mut().set_tool(Tool::Rectangle),
         "arrow" => state.borrow_mut().set_tool(Tool::Arrow),
+        "pen" => state.borrow_mut().set_tool(Tool::Freehand),
+        "clone" => state.borrow_mut().set_tool(Tool::ScreenCopy),
         "blur" => state.borrow_mut().set_tool(Tool::Blur),
         "gaussian" => state.borrow_mut().set_tool(Tool::Gaussian),
         "redact" => {
@@ -891,6 +944,8 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             gdk::Key::e => st.set_tool(Tool::Edit),
             gdk::Key::r => st.set_tool(Tool::Rectangle),
             gdk::Key::z => st.set_tool(Tool::Arrow),
+            gdk::Key::f => st.set_tool(Tool::Freehand),
+            gdk::Key::i => st.set_tool(Tool::ScreenCopy),
             gdk::Key::u => st.set_tool(Tool::Blur),
             gdk::Key::b => st.set_tool(Tool::Gaussian),
             gdk::Key::g => { st.mode = SessionMode::Screenshot; st.set_tool(Tool::Redact); },
@@ -991,6 +1046,7 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
         }
     }
 
+    draw_screen_copies(cr, &st, mon);
     for (index, ann) in st.annotations.iter().enumerate() {
         if st.pending_text_edit != Some(index) {
             draw_annotation(cr, ann, &to_local);
@@ -1043,6 +1099,23 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 Tool::Redact => Some(Annotation::Redact {
                     rect: AppState::normalize(start, cur),
                 }),
+                Tool::Freehand => Some(Annotation::Freehand {
+                    points: st.freehand_points.clone(),
+                    color: st.current_color,
+                }),
+                Tool::ScreenCopy => {
+                    // The area being copied: a dashed outline, not a shape.
+                    let (x, y, w, h) = AppState::normalize(start, cur);
+                    let (lx, ly) = to_local(x, y);
+                    let _ = cr.save();
+                    cr.set_dash(&[5.0, 4.0], 0.0);
+                    cr.set_line_width(1.5);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+                    cr.rectangle(lx, ly, w, h);
+                    let _ = cr.stroke();
+                    let _ = cr.restore();
+                    None
+                }
                 Tool::Stepper => Some(Annotation::Step {
                     pos: cur,
                     number: st
@@ -1162,6 +1235,8 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
                 Tool::Redact => "redact",
                 Tool::Text => "text",
                 Tool::Stepper => "step",
+                Tool::Freehand => "pen",
+                Tool::ScreenCopy => "clone",
             };
             let active_id = if st.mode == SessionMode::Recording { None } else if st.mode == SessionMode::Ocr { Some("ocr") } else if st.refine_selection && st.tool == Tool::Selection {Some("refine")} else { Some(active_tool) };
             toolbar::draw_toolbar(
@@ -1490,13 +1565,11 @@ fn draw_annotation_selection(
     let _ = cr.restore();
 }
 
-/// Only the white annotation swatch uses dark step digits.
-/// All other colors use white, irrespective of relative luminance.
+/// White and pastel step markers use dark digits; every other color uses
+/// white. Pastels are recognisable by having no dark channel at all.
 fn step_text_color(fill: (f64, f64, f64)) -> (f64, f64, f64) {
-    let is_white = (fill.0 - 1.0).abs() < 0.001
-        && (fill.1 - 1.0).abs() < 0.001
-        && (fill.2 - 1.0).abs() < 0.001;
-    if is_white { (0.06, 0.07, 0.09) } else { (1.0, 1.0, 1.0) }
+    let light = fill.0.min(fill.1).min(fill.2) >= 0.69;
+    if light { (0.06, 0.07, 0.09) } else { (1.0, 1.0, 1.0) }
 }
 
 pub(crate) fn draw_annotation(
@@ -1533,6 +1606,27 @@ pub(crate) fn draw_annotation(
         }
         // Raster effects are drawn by draw_effects using screenshot pixels.
         Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => {}
+        // Pixels are drawn by draw_screen_copies / the export's paste step.
+        Annotation::ScreenCopy { .. } => {}
+        Annotation::Freehand { points, color } => {
+            let Some(first) = points.first() else { return };
+            let _ = cr.save();
+            cr.set_source_rgba(color.0, color.1, color.2, 1.0);
+            cr.set_line_width(3.0);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+            let (x, y) = to_local(first.0, first.1);
+            cr.move_to(x, y);
+            if points.len() == 1 {
+                cr.line_to(x, y);
+            }
+            for point in &points[1..] {
+                let (x, y) = to_local(point.0, point.1);
+                cr.line_to(x, y);
+            }
+            let _ = cr.stroke();
+            let _ = cr.restore();
+        }
         Annotation::Text { pos, text, color } => {
             let (lx, ly) = to_local(pos.0, pos.1);
             cr.set_source_rgba(color.0, color.1, color.2, 1.0);
@@ -1585,6 +1679,10 @@ mod tests {
         assert_eq!(super::step_text_color((0.0, 0.0, 0.0)), (1.0, 1.0, 1.0));
         assert_eq!(super::step_text_color((1.0, 0.75, 0.35)), (1.0, 1.0, 1.0));
         assert_eq!(super::step_text_color((0.31, 0.80, 0.59)), (1.0, 1.0, 1.0));
+        for pastel in &crate::toolbar::ANNOTATION_COLORS[6..] {
+            let digits = super::step_text_color(*pastel);
+            assert!(digits.0 < 0.2, "pastel {pastel:?} needs dark digits");
+        }
     }
 
     #[test]

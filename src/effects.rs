@@ -19,6 +19,13 @@ pub fn effect_spec(annotation: &Annotation) -> Option<(GlobalRect, Kind)> {
     }
 }
 
+/// Pixels of a global logical rectangle of the frozen screenshot, clipped to
+/// the image. Used by screen copies, which paste these pixels elsewhere.
+pub fn crop_global(full: &RgbaImage, rect: GlobalRect, scale: f64, origin: (f64, f64)) -> Option<RgbaImage> {
+    let (x, y, w, h) = clip_rect(global_pixel_rect(rect, scale, origin), full.width(), full.height())?;
+    Some(imageops::crop_imm(full, x, y, w, h).to_image())
+}
+
 /// Clip a possibly off-screen effect rectangle before any image addressing.
 fn clip_rect(rect: (i32, i32, i32, i32), width: u32, height: u32) -> Option<(u32,u32,u32,u32)> {
     let (x,y,w,h) = rect;

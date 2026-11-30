@@ -111,6 +111,8 @@ pub enum Tool {
     Redact,
     Text,
     Stepper,
+    Freehand,
+    ScreenCopy,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +146,17 @@ pub enum Annotation {
         number: usize,
         color: (f64, f64, f64),
     },
+    /// A pen stroke through every recorded pointer position.
+    Freehand {
+        points: Vec<(f64, f64)>,
+        color: (f64, f64, f64),
+    },
+    /// Pixels copied from `source` on the frozen screenshot and pasted into
+    /// `rect`, which can be moved and resized like a rectangle.
+    ScreenCopy {
+        rect: GlobalRect,
+        source: GlobalRect,
+    },
 }
 
 impl Annotation {
@@ -156,12 +169,24 @@ impl Annotation {
             Self::Redact { .. } => Tool::Redact,
             Self::Text { .. } => Tool::Text,
             Self::Step { .. } => Tool::Stepper,
+            Self::Freehand { .. } => Tool::Freehand,
+            Self::ScreenCopy { .. } => Tool::ScreenCopy,
         }
     }
 
     pub fn bounds(&self) -> GlobalRect {
         match self {
-            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => *rect,
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect }
+            | Self::ScreenCopy { rect, .. } => *rect,
+            Self::Freehand { points, .. } => {
+                let Some(first) = points.first() else { return (0.0, 0.0, 0.0, 0.0) };
+                let (mut x0, mut y0, mut x1, mut y1) = (first.0, first.1, first.0, first.1);
+                for p in points {
+                    x0 = x0.min(p.0); y0 = y0.min(p.1);
+                    x1 = x1.max(p.0); y1 = y1.max(p.1);
+                }
+                (x0 - 4.0, y0 - 4.0, x1 - x0 + 8.0, y1 - y0 + 8.0)
+            }
             Self::Arrow { from, to, .. } => {
                 let (x, y, w, h) = AppState::normalize(*from, *to);
                 (x - 14.0, y - 14.0, w + 28.0, h + 28.0)
@@ -177,7 +202,8 @@ impl Annotation {
     /// Handles are in global logical coordinates so they work across monitors.
     pub fn handles(&self) -> Vec<(ResizeHandle, (f64, f64))> {
         match self {
-            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => {
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect }
+            | Self::ScreenCopy { rect, .. } => {
                 let (x, y, w, h) = *rect;
                 vec![
                     (ResizeHandle::TopLeft, (x, y)),
@@ -192,13 +218,14 @@ impl Annotation {
             ],
             // Text and numbered steps are movable; only geometric shapes
             // expose resize handles at present.
-            Self::Text { .. } | Self::Step { .. } => Vec::new(),
+            Self::Text { .. } | Self::Step { .. } | Self::Freehand { .. } => Vec::new(),
         }
     }
 
     pub fn resized(&self, handle: ResizeHandle, point: (f64, f64)) -> Self {
         match self {
-            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect } => {
+            Self::Rectangle { rect, .. } | Self::Blur { rect } | Self::Gaussian { rect } | Self::Redact { rect }
+            | Self::ScreenCopy { rect, .. } => {
                 let (x, y, w, h) = *rect;
                 let opposite = match handle {
                     ResizeHandle::TopLeft => (x + w, y + h),
@@ -212,6 +239,8 @@ impl Annotation {
                 new_rect.3 = new_rect.3.max(4.0);
                 if let Self::Rectangle { color, .. } = self {
                     Self::Rectangle { rect: new_rect, color: *color }
+                } else if let Self::ScreenCopy { source, .. } = self {
+                    Self::ScreenCopy { rect: new_rect, source: *source }
                 } else if matches!(self, Self::Gaussian { .. }) {
                     Self::Gaussian { rect: new_rect }
                 } else if matches!(self, Self::Redact { .. }) {
@@ -232,6 +261,10 @@ impl Annotation {
     pub fn hit_test(&self, point: (f64, f64)) -> bool {
         match self {
             Self::Arrow { from, to, .. } => point_segment_distance(point, *from, *to) <= 10.0,
+            Self::Freehand { points, .. } => match points.as_slice() {
+                [only] => point_segment_distance(point, *only, *only) <= 8.0,
+                _ => points.windows(2).any(|pair| point_segment_distance(point, pair[0], pair[1]) <= 8.0),
+            },
             Self::Step { pos, .. } => {
                 (point.0 - pos.0).powi(2) + (point.1 - pos.1).powi(2) <= 18.0_f64.powi(2)
             }
@@ -272,6 +305,14 @@ impl Annotation {
                 pos: (pos.0 + dx, pos.1 + dy),
                 number: *number,
                 color: *color,
+            },
+            Self::Freehand { points, color } => Self::Freehand {
+                points: points.iter().map(|p| (p.0 + dx, p.1 + dy)).collect(),
+                color: *color,
+            },
+            Self::ScreenCopy { rect, source } => Self::ScreenCopy {
+                rect: translate_rect(*rect),
+                source: *source,
             },
         }
     }
@@ -440,6 +481,8 @@ pub struct AppState {
     pub effect_cache: std::cell::RefCell<crate::overlay::EffectCache>,
     pub drag_start: Option<(f64, f64)>,
     pub drag_current: Option<(f64, f64)>,
+    /// Pointer positions of the freehand stroke being drawn right now.
+    pub freehand_points: Vec<(f64, f64)>,
     /// True between button-press and button-release. We don't rely on GTK's
     /// GestureDrag for this because each monitor is a *separate* Wayland
     /// surface -- a drag gesture tied to one surface doesn't reliably
@@ -534,6 +577,7 @@ impl AppState {
             effect_cache: std::cell::RefCell::new(crate::overlay::EffectCache::default()),
             drag_start: None,
             drag_current: None,
+            freehand_points: Vec::new(),
             pointer_down: false,
             last_global_pos: (0.0, 0.0),
             active_monitor: None,
@@ -804,6 +848,14 @@ impl AppState {
         self.push_history(before);
     }
 
+    /// Paste a copy of `source` slightly offset from it. It is selected, so
+    /// the next drag moves it into place; dragging elsewhere copies again.
+    pub fn add_screen_copy(&mut self, source: GlobalRect) {
+        const OFFSET: f64 = 24.0;
+        let rect = (source.0 + OFFSET, source.1 + OFFSET, source.2, source.3);
+        self.add_annotation(Annotation::ScreenCopy { rect, source });
+    }
+
     pub fn clear_annotations(&mut self) {
         if !self.annotations.is_empty() {
             let before = self.snapshot();
@@ -821,15 +873,19 @@ impl AppState {
         let Some(annotation) = self.annotations.get(index) else { return; };
         let old = match annotation {
             Annotation::Rectangle { color, .. } | Annotation::Arrow { color, .. }
-            | Annotation::Text { color, .. } | Annotation::Step { color, .. } => *color,
-            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => return,
+            | Annotation::Text { color, .. } | Annotation::Step { color, .. }
+            | Annotation::Freehand { color, .. } => *color,
+            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. }
+            | Annotation::ScreenCopy { .. } => return,
         };
         if old == color { return; }
         let before = self.snapshot();
         match &mut self.annotations[index] {
             Annotation::Rectangle { color: value, .. } | Annotation::Arrow { color: value, .. }
-            | Annotation::Text { color: value, .. } | Annotation::Step { color: value, .. } => *value = color,
-            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. } => {}
+            | Annotation::Text { color: value, .. } | Annotation::Step { color: value, .. }
+            | Annotation::Freehand { color: value, .. } => *value = color,
+            Annotation::Blur { .. } | Annotation::Gaussian { .. } | Annotation::Redact { .. }
+            | Annotation::ScreenCopy { .. } => {}
         }
         self.push_history(before);
     }
@@ -1038,6 +1094,7 @@ impl AppState {
         self.pointer_down = false;
         self.drag_start = None;
         self.drag_current = None;
+        self.freehand_points.clear();
         self.dragging_palette = false;
         self.palette_drag_anchor = None;
         self.pending_text_pos = None;
@@ -1050,7 +1107,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{
-        Annotation, AppState, ColorFormat, Monitor, Tool, MAX_SELECTION_ZOOM, MIN_SELECTION_ZOOM,
+        Annotation, AppState, ColorFormat, Monitor, ResizeHandle, Tool, MAX_SELECTION_ZOOM, MIN_SELECTION_ZOOM,
     };
     use image::RgbaImage;
 
@@ -1188,6 +1245,38 @@ mod tests {
             RgbaImage::new(10, 10), super::SessionMode::Screenshot, false,
         );
         assert_eq!(state.output_mode, super::OutputMode::Clipboard);
+    }
+
+    #[test]
+    fn freehand_strokes_hit_test_along_the_line_and_move() {
+        let stroke = Annotation::Freehand { points: vec![(10.0, 10.0), (50.0, 10.0), (50.0, 50.0)], color: (1.0, 0.0, 0.0) };
+        assert!(stroke.hit_test((30.0, 12.0)));
+        assert!(stroke.hit_test((48.0, 30.0)));
+        assert!(!stroke.hit_test((20.0, 40.0)), "empty space inside the bend is not the stroke");
+        assert_eq!(stroke.tool(), Tool::Freehand);
+        assert!(stroke.handles().is_empty());
+        let moved = stroke.translated(5.0, -5.0);
+        assert_eq!(moved, Annotation::Freehand { points: vec![(15.0, 5.0), (55.0, 5.0), (55.0, 45.0)], color: (1.0, 0.0, 0.0) });
+        let mut state = editor_state();
+        state.add_annotation(stroke);
+        state.set_annotation_color(crate::toolbar::ANNOTATION_COLORS[9]);
+        assert!(matches!(&state.annotations[0], Annotation::Freehand { color, .. } if *color == crate::toolbar::ANNOTATION_COLORS[9]));
+    }
+
+    #[test]
+    fn screen_copy_is_pasted_selected_and_can_be_dragged_and_resized() {
+        let mut state = editor_state();
+        state.set_tool(Tool::ScreenCopy);
+        state.add_screen_copy((10.0, 10.0, 30.0, 20.0));
+        assert_eq!(state.annotations[0], Annotation::ScreenCopy { rect: (34.0, 34.0, 30.0, 20.0), source: (10.0, 10.0, 30.0, 20.0) });
+        assert_eq!(state.selected_annotation, Some(0));
+        // Dragging the copy moves it without changing what it shows.
+        assert!(state.begin_annotation_drag((49.0, 44.0)));
+        state.update_annotation_drag((109.0, 94.0));
+        state.finish_annotation_drag();
+        assert_eq!(state.annotations[0], Annotation::ScreenCopy { rect: (94.0, 84.0, 30.0, 20.0), source: (10.0, 10.0, 30.0, 20.0) });
+        let bigger = state.annotations[0].resized(ResizeHandle::BottomRight, (154.0, 124.0));
+        assert_eq!(bigger, Annotation::ScreenCopy { rect: (94.0, 84.0, 60.0, 40.0), source: (10.0, 10.0, 30.0, 20.0) });
     }
 
     #[test]

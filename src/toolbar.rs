@@ -14,15 +14,21 @@ const ACTION_BUTTON: f64 = 32.0;
 const FONT: &str = "DejaVu Sans";
 pub const PALETTE_HANDLE_ID: &str = "drag";
 
-/// Annotation colors in the same order as the keyboard shortcuts 1–6.
-/// These are intentionally legible on both dark and light screenshots.
-pub const ANNOTATION_COLORS: [(f64, f64, f64); 6] = [
+/// Annotation colors. The first six match the keyboard shortcuts 1–6 and
+/// are legible on both dark and light screenshots; the last six are pastels.
+pub const ANNOTATION_COLORS: [(f64, f64, f64); 12] = [
     (0.97, 0.30, 0.34), // coral red
     (1.00, 0.75, 0.35), // amber
     (0.31, 0.80, 0.59), // green
     (0.35, 0.66, 0.98), // blue
     (0.75, 0.57, 0.96), // violet
     (1.00, 1.00, 1.00), // white
+    (0.98, 0.72, 0.78), // pastel pink
+    (1.00, 0.82, 0.70), // pastel peach
+    (0.99, 0.95, 0.70), // pastel butter
+    (0.72, 0.92, 0.80), // pastel mint
+    (0.70, 0.84, 0.98), // pastel sky
+    (0.82, 0.76, 0.98), // pastel lavender
 ];
 
 /// Every tool sits directly in the bar: there are no submenus to open.
@@ -32,14 +38,19 @@ const PALETTE_BUTTONS: &[(&str, &str)] = &[
     ("edit", "Select and edit annotations (E)"),
     ("rect", "Rectangle (R)"),
     ("arrow", "Arrow (Z)"),
+    ("pen", "Freehand drawing (F)"),
     ("text", "Text (T)"),
     ("step", "Numbered step (S)"),
+    ("clone", "Screen copy: select an area, then drag the copy into place (I)"),
     ("blur", "Pixelate (U)"),
     ("gaussian", "Gaussian blur (B)"),
     ("redact", "Permanent redaction (G)"),
     ("color-1", "Red (1)"), ("color-2", "Amber (2)"),
     ("color-3", "Green (3)"), ("color-4", "Blue (4)"),
     ("color-5", "Violet (5)"), ("color-6", "White (6)"),
+    ("color-7", "Pastel pink"), ("color-8", "Pastel peach"),
+    ("color-9", "Pastel yellow"), ("color-10", "Pastel mint"),
+    ("color-11", "Pastel blue"), ("color-12", "Pastel lavender"),
     ("refine", "Adjust crop (X)"),
     ("ocr", "Copy text (O)"),
     ("pin", "Pin crop or select a region to pin (Ctrl+P)"),
@@ -62,7 +73,7 @@ const RECORDING_BUTTONS: &[(&str, &str)] = &[
 ];
 
 /// Groups separated by whitespace and a hairline divider.
-const GROUP_STARTS: &[&str] = &["rect", "color-1", "refine", "video", "save", "copy", "audio", "rec-start", "cancel"];
+const GROUP_STARTS: &[&str] = &["rect", "color-1", "color-7", "refine", "video", "save", "copy", "audio", "rec-start", "cancel"];
 
 const COLOR_FORMAT_BUTTONS: &[(&str, &str)] = &[
     ("hex", "HEX"),
@@ -167,15 +178,8 @@ pub fn hit_test(buttons: &[ToolbarButton], x: f64, y: f64) -> Option<&'static st
 }
 
 pub fn color_index(id: &str) -> Option<usize> {
-    match id {
-        "color-1" => Some(0),
-        "color-2" => Some(1),
-        "color-3" => Some(2),
-        "color-4" => Some(3),
-        "color-5" => Some(4),
-        "color-6" => Some(5),
-        _ => None,
-    }
+    let n: usize = id.strip_prefix("color-")?.parse().ok()?;
+    (1..=ANNOTATION_COLORS.len()).contains(&n).then(|| n - 1)
 }
 
 pub fn draw_toolbar(
@@ -327,6 +331,8 @@ fn shortcut(id: &str) -> Option<&'static str> {
         "edit" => Some("E"),
         "rect" => Some("R"),
         "arrow" => Some("Z"),
+        "pen" => Some("F"),
+        "clone" => Some("I"),
         "blur" => Some("U"),
         "gaussian" => Some("B"),
         "text" => Some("T"),
@@ -553,6 +559,22 @@ fn draw_icon(cr: &Context, id: &str) {
             cr.arc(0.0, 0.0, 7.0, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }
+        "pen" => {
+            // A loose freehand squiggle.
+            cr.move_to(-8.0, 5.0);
+            cr.curve_to(-5.0, -6.0, -2.0, -6.0, 0.0, 0.0);
+            cr.curve_to(2.0, 6.0, 5.0, 6.0, 8.0, -5.0);
+            let _ = cr.stroke();
+        }
+        "clone" => {
+            // Dashed source area and a solid pasted copy.
+            cr.set_dash(&[2.0, 2.0], 0.0);
+            cr.rectangle(-8.0, -8.0, 9.0, 8.0);
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+            cr.rectangle(-1.0, 0.0, 9.0, 8.0);
+            let _ = cr.stroke();
+        }
         "cancel" => {
             cr.move_to(-5.5,-5.5); cr.line_to(5.5,5.5);
             cr.move_to(5.5,-5.5); cr.line_to(-5.5,5.5);
@@ -578,7 +600,8 @@ mod tests {
     #[test]
     fn palette_fits_common_screens_and_hitboxes_do_not_overlap() {
         let buttons = layout_palette_buttons(OutputMode::Both);
-        assert!(buttons_width(&buttons) < 900.0);
+        // Fits a 1280 px wide monitor with margin to spare.
+        assert!(buttons_width(&buttons) < 1100.0, "{}", buttons_width(&buttons));
         for pair in buttons.windows(2) {
             assert!(pair[0].rect.0 + pair[0].rect.2 < pair[1].rect.0);
         }
@@ -598,18 +621,22 @@ mod tests {
 
     #[test]
     fn swatch_ids_are_explicit_and_stable() {
-        for i in 1..=6 {
+        for i in 1..=12 {
             assert_eq!(color_index(&format!("color-{i}")), Some(i - 1));
         }
-        assert_eq!(color_index("color-7"), None);
+        assert_eq!(color_index("color-0"), None);
+        assert_eq!(color_index("color-13"), None);
+        assert_eq!(color_index("color-menu"), None);
     }
 
     #[test]
     fn every_tool_is_in_the_bar_without_submenus() {
         let base: Vec<_> = layout_palette_buttons(OutputMode::Both).iter().map(|b| b.id).collect();
         assert_eq!(base, [
-            "drag", "sel", "edit", "rect", "arrow", "text", "step", "blur", "gaussian", "redact",
+            "drag", "sel", "edit", "rect", "arrow", "pen", "text", "step", "clone",
+            "blur", "gaussian", "redact",
             "color-1", "color-2", "color-3", "color-4", "color-5", "color-6",
+            "color-7", "color-8", "color-9", "color-10", "color-11", "color-12",
             "refine", "ocr", "pin", "video", "cancel",
         ]);
         for menu_opener in ["draw", "effects", "color-menu", "more", "rec-settings"] {
