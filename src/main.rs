@@ -10,6 +10,7 @@ mod capture;
 mod export;
 mod effects;
 mod overlay;
+mod picker;
 mod pin;
 mod history;
 mod ocr;

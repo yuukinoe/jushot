@@ -514,6 +514,8 @@ pub struct AppState {
     /// User-controlled offset from the palette's default top-center position;
     /// draggable via its handle, see toolbar::PALETTE_HANDLE_ID.
     pub palette_offset: (f64, f64),
+    /// The any-color picker panel, while it is open.
+    pub color_picker: Option<crate::picker::Picker>,
     pub dragging_palette: bool,
     pub palette_drag_anchor: Option<(f64, f64)>,
     pub palette_offset_at_drag_start: (f64, f64),
@@ -596,6 +598,7 @@ impl AppState {
             recording_buttons,
             recording_settings: crate::recording::RecordingSettings::load(),
             palette_offset: (0.0, 16.0),
+            color_picker: None,
             dragging_palette: false,
             palette_drag_anchor: None,
             palette_offset_at_drag_start: (0.0, 16.0),
@@ -693,6 +696,31 @@ impl AppState {
             centered_x + self.palette_offset.0,
             mon.y as f64 + self.palette_offset.1,
         )
+    }
+
+    /// Top-left of the open color picker panel: centered under its toolbar
+    /// button, kept on the monitor, and above the bar near the bottom edge.
+    pub fn color_picker_origin(&self) -> Option<(f64, f64)> {
+        self.color_picker?;
+        if !matches!(self.mode, SessionMode::Screenshot | SessionMode::Ocr) { return None; }
+        let button = self.palette_buttons.iter().find(|b| b.id == "color-custom")?;
+        let anchor = self.palette_anchor();
+        let monitor = self.monitors.get(self.active_monitor.unwrap_or(0))?;
+        let (width, height) = (crate::picker::PANEL_W, crate::picker::PANEL_H);
+        let left = monitor.x as f64 + 8.0;
+        let right = (monitor.x as f64 + monitor.logical_width() - width - 8.0).max(left);
+        let x = (anchor.0 + button.rect.0 + button.rect.2 / 2.0 - width / 2.0).clamp(left, right);
+        let below = anchor.1 + 54.0;
+        let bottom = monitor.y as f64 + monitor.logical_height() - 8.0;
+        let y = if below + height > bottom { (anchor.1 - height - 12.0).max(monitor.y as f64 + 8.0) } else { below };
+        Some((x, y))
+    }
+
+    pub fn toggle_color_picker(&mut self) {
+        self.color_picker = match self.color_picker {
+            Some(_) => None,
+            None => Some(crate::picker::Picker::from_rgb(self.current_color)),
+        };
     }
 
     pub fn current_palette(&self) -> &[ToolbarButton] {
@@ -1245,6 +1273,29 @@ mod tests {
             RgbaImage::new(10, 10), super::SessionMode::Screenshot, false,
         );
         assert_eq!(state.output_mode, super::OutputMode::Clipboard);
+    }
+
+    #[test]
+    fn color_picker_opens_under_its_button_and_sets_any_color() {
+        let mut state = editor_state();
+        state.monitors[0].width = 1920;
+        state.monitors[0].height = 1080;
+        assert!(state.color_picker_origin().is_none());
+        state.toggle_color_picker();
+        let origin = state.color_picker_origin().unwrap();
+        assert!(origin.1 > state.palette_anchor().1);
+        assert!(origin.0 >= 8.0 && origin.0 + crate::picker::PANEL_W <= 1920.0 - 8.0);
+        let picker = state.color_picker.as_mut().unwrap();
+        picker.hue = 0.5;
+        picker.saturation = 1.0;
+        picker.value = 1.0;
+        let color = picker.rgb();
+        state.set_annotation_color(color);
+        assert_eq!(state.current_color, (0.0, 1.0, 1.0));
+        state.palette_offset.1 = 1000.0;
+        assert!(state.color_picker_origin().unwrap().1 < state.palette_anchor().1, "flips above near the bottom");
+        state.toggle_color_picker();
+        assert!(state.color_picker.is_none());
     }
 
     #[test]

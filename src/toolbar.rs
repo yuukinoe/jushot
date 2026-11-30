@@ -51,6 +51,7 @@ const PALETTE_BUTTONS: &[(&str, &str)] = &[
     ("color-7", "Pastel pink"), ("color-8", "Pastel peach"),
     ("color-9", "Pastel yellow"), ("color-10", "Pastel mint"),
     ("color-11", "Pastel blue"), ("color-12", "Pastel lavender"),
+    ("color-custom", "Pick any color"),
     ("refine", "Adjust crop (X)"),
     ("ocr", "Copy text (O)"),
     ("pin", "Pin crop or select a region to pin (Ctrl+P)"),
@@ -188,7 +189,7 @@ pub fn draw_toolbar(
     active_id: Option<&str>,
     hovered_id: Option<&str>,
     current_color: Option<(f64, f64, f64)>,
-    _history_enabled: (bool, bool),
+    picker_open: bool,
     local: impl Fn(f64, f64) -> (f64, f64),
     recording: Option<&crate::recording::RecordingSettings>,
 ) {
@@ -234,6 +235,10 @@ pub fn draw_toolbar(
         let hovered = enabled && hovered_id == Some(button.id);
         if button.id == PALETTE_HANDLE_ID {
             grip(cr, x + button.rect.2 / 2.0, y + HEIGHT / 2.0, hovered);
+            continue;
+        }
+        if button.id == "color-custom" {
+            draw_picker_swatch(cr, x, y, button.rect.2, current_color, picker_open, hovered);
             continue;
         }
         if let Some(index) = color_index(button.id) {
@@ -421,6 +426,35 @@ fn draw_swatch(
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.3);
     cr.set_line_width(0.8);
     let _ = cr.stroke();
+}
+
+/// A rainbow ring around the current color: opens the any-color picker.
+fn draw_picker_swatch(
+    cr: &Context, x: f64, y: f64, width: f64,
+    current: Option<(f64, f64, f64)>, active: bool, hovered: bool,
+) {
+    let cx = x + width / 2.0;
+    let cy = y + HEIGHT / 2.0;
+    if active || hovered {
+        cr.set_source_rgba(0.89, 0.94, 0.96, if active { 0.92 } else { 0.48 });
+        cr.set_line_width(if active { 1.7 } else { 1.0 });
+        cr.arc(cx, cy, 11.4, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+    }
+    let segments = 12;
+    cr.set_line_width(3.0);
+    for i in 0..segments {
+        let start = i as f64 / segments as f64 * std::f64::consts::TAU;
+        let end = (i + 1) as f64 / segments as f64 * std::f64::consts::TAU;
+        let (r, g, b) = crate::picker::hsv_to_rgb(i as f64 / segments as f64, 0.85, 1.0);
+        cr.set_source_rgb(r, g, b);
+        cr.arc(cx, cy, 7.5, start, end + 0.02);
+        let _ = cr.stroke();
+    }
+    let (r, g, b) = current.unwrap_or(ANNOTATION_COLORS[0]);
+    cr.set_source_rgb(r, g, b);
+    cr.arc(cx, cy, 4.2, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
 }
 
 /// Simple 20x20 stroke icons in local coordinates centered at (0, 0).
@@ -636,7 +670,7 @@ mod tests {
             "drag", "sel", "edit", "rect", "arrow", "pen", "text", "step", "clone",
             "blur", "gaussian", "redact",
             "color-1", "color-2", "color-3", "color-4", "color-5", "color-6",
-            "color-7", "color-8", "color-9", "color-10", "color-11", "color-12",
+            "color-7", "color-8", "color-9", "color-10", "color-11", "color-12", "color-custom",
             "refine", "ocr", "pin", "video", "cancel",
         ]);
         for menu_opener in ["draw", "effects", "color-menu", "more", "rec-settings"] {

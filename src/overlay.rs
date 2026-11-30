@@ -356,6 +356,16 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
             st.window_snap_modifier = shift_pressed;
 
             let redraw_all = monitor_changed || modifier_changed || st.annotation_drag.is_some() || st.selection_drag.is_some() || st.dragging_palette || st.pointer_down;
+            let picker_drag = st.color_picker.and_then(|p| p.dragging).zip(st.color_picker_origin());
+            if let Some((part, origin)) = picker_drag {
+                let color = st.color_picker.as_mut().map(|picker| {
+                    picker.drag_to(part, origin, g);
+                    picker.rgb()
+                });
+                if let Some(color) = color { st.current_color = color; }
+                st.redraw_all();
+                return;
+            }
             if st.annotation_drag.is_some() {
                 st.update_annotation_drag(g);
             } else if st.selection_drag.is_some() {
@@ -500,6 +510,28 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                 }
                 return;
             }
+            // The color picker panel floats over the canvas; its clicks never
+            // draw. A click anywhere else on the canvas only closes it.
+            if let Some(origin) = st.color_picker_origin() {
+                if let Some(part) = crate::picker::Picker::part_at(origin, g) {
+                    let color = st.color_picker.as_mut().map(|picker| {
+                        picker.dragging = Some(part);
+                        picker.drag_to(part, origin, g);
+                        picker.rgb()
+                    });
+                    if let Some(color) = color { st.current_color = color; }
+                    st.redraw_all();
+                    return;
+                }
+                if crate::picker::contains(origin, g) {
+                    return;
+                }
+                if !toolbar::hit_test_chrome(&palette, g.0, g.1) {
+                    st.color_picker = None;
+                    st.redraw_all();
+                    return;
+                }
+            }
             // Padding and separators belong to the toolbar, not the canvas.
             if toolbar::hit_test_chrome(&palette, g.0, g.1) {
                 return;
@@ -549,6 +581,16 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                 .contains(gdk::ModifierType::SHIFT_MASK);
             let _ = (x, y); // see comment above: last_global_pos is authoritative
 
+            let picked = st.color_picker.as_mut().filter(|p| p.dragging.is_some()).map(|picker| {
+                picker.dragging = None;
+                picker.rgb()
+            });
+            if let Some(color) = picked {
+                // One undoable recolor of the selected shape per pick.
+                st.set_annotation_color(color);
+                st.redraw_all();
+                return;
+            }
             if st.annotation_drag.is_some() {
                 st.finish_annotation_drag();
                 st.redraw_all();
@@ -695,8 +737,15 @@ fn delayed_capture(state: &Rc<RefCell<AppState>>, seconds: u64) {
 }
 
 fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
+    if id == "color-custom" {
+        let mut st = state.borrow_mut();
+        st.toggle_color_picker();
+        st.redraw_all();
+        return;
+    }
     if let Some(index) = toolbar::color_index(id) {
         let mut st = state.borrow_mut();
+        st.color_picker = None;
         st.set_annotation_color(toolbar::ANNOTATION_COLORS[index]);
         st.redraw_all();
         return;
@@ -913,6 +962,10 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
 
         match key {
             gdk::Key::Escape => {
+                if st.color_picker.take().is_some() {
+                    st.redraw_all();
+                    return glib::Propagation::Stop;
+                }
                 drop(st);
                 export::finalize(&state, export::Action::Cancel);
                 return glib::Propagation::Stop;
@@ -1209,7 +1262,7 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
             let formats = toolbar::resolve_palette(&st.color_format_buttons, anchor);
             toolbar::draw_toolbar(
                 cr, &formats, Some(st.color_format.id()), st.hovered_control, None,
-                (false, false), to_local, None,
+                false, to_local, None,
             );
         } else if st.mode == SessionMode::Scrolling {
             let note = "DRAG A REGION  ·  ENTER TO START  ·  X TO ADJUST";
@@ -1242,10 +1295,13 @@ fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_i
             toolbar::draw_toolbar(
                 cr, &palette, active_id, st.hovered_control,
                 (st.mode != SessionMode::Recording).then_some(st.current_color),
-                (st.can_undo(), st.can_redo()),
+                st.color_picker.is_some(),
                 to_local,
                 (st.mode == SessionMode::Recording).then_some(&st.recording_settings),
             );
+            if let (Some(picker), Some(origin)) = (st.color_picker, st.color_picker_origin()) {
+                crate::picker::draw(cr, &picker, to_local(origin.0, origin.1));
+            }
             // An armed Pin operation must look different from an inert button.
             // This is drawn only on the overlay and never enters the screenshot.
             let instruction = if st.pin_on_capture && st.selection.is_none() {
