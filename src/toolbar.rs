@@ -14,22 +14,8 @@ const ACTION_BUTTON: f64 = 32.0;
 const FONT: &str = "DejaVu Sans";
 pub const PALETTE_HANDLE_ID: &str = "drag";
 
-/// Annotation colors. The first six match the keyboard shortcuts 1–6 and
-/// are legible on both dark and light screenshots; the last six are pastels.
-pub const ANNOTATION_COLORS: [(f64, f64, f64); 12] = [
-    (0.97, 0.30, 0.34), // coral red
-    (1.00, 0.75, 0.35), // amber
-    (0.31, 0.80, 0.59), // green
-    (0.35, 0.66, 0.98), // blue
-    (0.75, 0.57, 0.96), // violet
-    (1.00, 1.00, 1.00), // white
-    (0.98, 0.72, 0.78), // pastel pink
-    (1.00, 0.82, 0.70), // pastel peach
-    (0.99, 0.95, 0.70), // pastel butter
-    (0.72, 0.92, 0.80), // pastel mint
-    (0.70, 0.84, 0.98), // pastel sky
-    (0.82, 0.76, 0.98), // pastel lavender
-];
+/// Starting annotation color; any other color comes from the picker.
+pub const DEFAULT_COLOR: (f64, f64, f64) = (0.97, 0.30, 0.34); // coral red
 
 /// Every tool sits directly in the bar: there are no submenus to open.
 const PALETTE_BUTTONS: &[(&str, &str)] = &[
@@ -45,12 +31,6 @@ const PALETTE_BUTTONS: &[(&str, &str)] = &[
     ("blur", "Pixelate (U)"),
     ("gaussian", "Gaussian blur (B)"),
     ("redact", "Permanent redaction (G)"),
-    ("color-1", "Red (1)"), ("color-2", "Amber (2)"),
-    ("color-3", "Green (3)"), ("color-4", "Blue (4)"),
-    ("color-5", "Violet (5)"), ("color-6", "White (6)"),
-    ("color-7", "Pastel pink"), ("color-8", "Pastel peach"),
-    ("color-9", "Pastel yellow"), ("color-10", "Pastel mint"),
-    ("color-11", "Pastel blue"), ("color-12", "Pastel lavender"),
     ("color-custom", "Pick any color"),
     ("refine", "Adjust crop (X)"),
     ("ocr", "Copy text (O)"),
@@ -74,7 +54,7 @@ const RECORDING_BUTTONS: &[(&str, &str)] = &[
 ];
 
 /// Groups separated by whitespace and a hairline divider.
-const GROUP_STARTS: &[&str] = &["rect", "color-1", "color-7", "refine", "video", "save", "copy", "audio", "rec-start", "cancel"];
+const GROUP_STARTS: &[&str] = &["rect", "color-custom", "refine", "video", "save", "copy", "audio", "rec-start", "cancel"];
 
 const COLOR_FORMAT_BUTTONS: &[(&str, &str)] = &[
     ("hex", "HEX"),
@@ -95,7 +75,7 @@ fn button_width(id: &str) -> f64 {
         "rec-delay" => 38.0,
         "hex" | "rgb" | "hsl" => 53.0,
         "cmyk" => 67.0,
-        id if id.starts_with("color-") => COLOR_BUTTON,
+        "color-custom" => COLOR_BUTTON,
         _ => ICON_BUTTON,
     }
 }
@@ -178,11 +158,6 @@ pub fn hit_test(buttons: &[ToolbarButton], x: f64, y: f64) -> Option<&'static st
     })
 }
 
-pub fn color_index(id: &str) -> Option<usize> {
-    let n: usize = id.strip_prefix("color-")?.parse().ok()?;
-    (1..=ANNOTATION_COLORS.len()).contains(&n).then(|| n - 1)
-}
-
 pub fn draw_toolbar(
     cr: &Context,
     buttons: &[ToolbarButton],
@@ -239,10 +214,6 @@ pub fn draw_toolbar(
         }
         if button.id == "color-custom" {
             draw_picker_swatch(cr, x, y, button.rect.2, current_color, picker_open, hovered);
-            continue;
-        }
-        if let Some(index) = color_index(button.id) {
-            draw_swatch(cr, x, y, button.rect.2, ANNOTATION_COLORS[index], current_color, hovered);
             continue;
         }
         if active || hovered {
@@ -342,12 +313,6 @@ fn shortcut(id: &str) -> Option<&'static str> {
         "gaussian" => Some("B"),
         "text" => Some("T"),
         "step" => Some("S"),
-        "color-1" => Some("1"),
-        "color-2" => Some("2"),
-        "color-3" => Some("3"),
-        "color-4" => Some("4"),
-        "color-5" => Some("5"),
-        "color-6" => Some("6"),
         "cancel" => Some("Esc"),
         "video" => Some("V"),
         "rec-start" => Some("Enter"),
@@ -403,31 +368,6 @@ fn grip(cr: &Context, cx: f64, cy: f64, hover: bool) {
     }
 }
 
-fn draw_swatch(
-    cr: &Context, x: f64, y: f64, width: f64,
-    rgb: (f64, f64, f64), current: Option<(f64, f64, f64)>, hovered: bool,
-) {
-    let cx = x + width / 2.0;
-    let cy = y + HEIGHT / 2.0;
-    let active = current.is_some_and(|current| {
-        (current.0 - rgb.0).abs() < 0.001 &&
-        (current.1 - rgb.1).abs() < 0.001 &&
-        (current.2 - rgb.2).abs() < 0.001
-    });
-    if active || hovered {
-        cr.set_source_rgba(0.89, 0.94, 0.96, if active { 0.92 } else { 0.48 });
-        cr.set_line_width(if active { 1.7 } else { 1.0 });
-        cr.arc(cx, cy, 11.4, 0.0, std::f64::consts::TAU);
-        let _ = cr.stroke();
-    }
-    cr.arc(cx, cy, 7.7, 0.0, std::f64::consts::TAU);
-    cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.3);
-    cr.set_line_width(0.8);
-    let _ = cr.stroke();
-}
-
 /// A rainbow ring around the current color: opens the any-color picker.
 fn draw_picker_swatch(
     cr: &Context, x: f64, y: f64, width: f64,
@@ -451,7 +391,7 @@ fn draw_picker_swatch(
         cr.arc(cx, cy, 7.5, start, end + 0.02);
         let _ = cr.stroke();
     }
-    let (r, g, b) = current.unwrap_or(ANNOTATION_COLORS[0]);
+    let (r, g, b) = current.unwrap_or(DEFAULT_COLOR);
     cr.set_source_rgb(r, g, b);
     cr.arc(cx, cy, 4.2, 0.0, std::f64::consts::TAU);
     let _ = cr.fill();
@@ -654,25 +594,15 @@ mod tests {
     }
 
     #[test]
-    fn swatch_ids_are_explicit_and_stable() {
-        for i in 1..=12 {
-            assert_eq!(color_index(&format!("color-{i}")), Some(i - 1));
-        }
-        assert_eq!(color_index("color-0"), None);
-        assert_eq!(color_index("color-13"), None);
-        assert_eq!(color_index("color-menu"), None);
-    }
-
-    #[test]
     fn every_tool_is_in_the_bar_without_submenus() {
         let base: Vec<_> = layout_palette_buttons(OutputMode::Both).iter().map(|b| b.id).collect();
         assert_eq!(base, [
             "drag", "sel", "edit", "rect", "arrow", "pen", "text", "step", "clone",
             "blur", "gaussian", "redact",
-            "color-1", "color-2", "color-3", "color-4", "color-5", "color-6",
-            "color-7", "color-8", "color-9", "color-10", "color-11", "color-12", "color-custom",
+            "color-custom",
             "refine", "ocr", "pin", "video", "cancel",
         ]);
+        assert!(!base.iter().any(|id| id.starts_with("color-") && *id != "color-custom"), "no preset swatches");
         for menu_opener in ["draw", "effects", "color-menu", "more", "rec-settings"] {
             assert!(!base.contains(&menu_opener));
         }
