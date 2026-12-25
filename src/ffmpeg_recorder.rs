@@ -170,9 +170,9 @@ pub struct Plan {
 
 fn command_for(plan: &Plan, feeds: &[AudioFeed], part: &Path) -> Command {
     let mut command = platform::command("ffmpeg");
-    command.args(["-hide_banner", "-loglevel", "warning", "-y", "-thread_queue_size", "64"]).args(&plan.video.args);
+    command.args(["-hide_banner", "-loglevel", "warning", "-y"]).args(&plan.video.args);
     for feed in feeds {
-        command.args(["-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar"])
+        command.args(["-probesize", "32", "-analyzeduration", "0", "-f", "f32le", "-ar"])
             .arg(feed.rate.to_string()).args(["-ac", "2", "-i"])
             .arg(format!("tcp://127.0.0.1:{}", feed.port));
     }
