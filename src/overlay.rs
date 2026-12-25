@@ -593,11 +593,10 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
     }
     {
         let state = state.clone();
-        click.connect_released(move |gesture, _n, x, y| {
+        // The position is not needed: last_global_pos is authoritative, see above.
+        let released = move |modifiers: gdk::ModifierType| {
             let mut st = state.borrow_mut();
-            st.window_snap_modifier = gesture.current_event_state()
-                .contains(gdk::ModifierType::SHIFT_MASK);
-            let _ = (x, y); // see comment above: last_global_pos is authoritative
+            st.window_snap_modifier = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
 
             let picked = st.color_picker.as_mut().filter(|p| p.dragging.is_some()).map(|picker| {
                 picker.dragging = None;
@@ -713,20 +712,25 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
                 Tool::Stepper => st.add_step(end),
             }
             st.redraw_all();
-        });
-    }
-    if std::env::var_os("JUSHOT_TRACE_EVENTS").is_some() { // TEMPORARY
-        click.connect_begin(|_, _| eprintln!("click begin"));
-        click.connect_end(|_, _| eprintln!("click end"));
-        click.connect_cancel(|_, _| eprintln!("click cancel"));
-        click.connect_released(|_, _, x, y| eprintln!("click released {x} {y}"));
-        let raw = gtk::EventControllerLegacy::new();
-        raw.set_propagation_phase(gtk::PropagationPhase::Capture);
-        raw.connect_event(|_, event| {
-            eprintln!("event {:?} {:?} {:?} {}", event.event_type(), event.position(), event.modifier_state(), event.time());
-            glib::Propagation::Proceed
-        });
-        area.add_controller(raw);
+        };
+        #[cfg(not(target_os = "macos"))]
+        click.connect_released(move |gesture, _n, _x, _y| released(gesture.current_event_state()));
+        // GDK on macOS tags motion with the buttons held right now, not when
+        // the pointer moved. A quick release is then already visible in the
+        // last motion event, which makes GTK cancel the click gesture without
+        // "released". The release itself still arrives.
+        #[cfg(target_os = "macos")]
+        {
+            let raw = gtk::EventControllerLegacy::new();
+            raw.connect_event(move |_, event| {
+                let button = event.downcast_ref::<gdk::ButtonEvent>().map(|event| event.button());
+                if event.event_type() == gdk::EventType::ButtonRelease && button == Some(1) {
+                    released(event.modifier_state());
+                }
+                glib::Propagation::Proceed
+            });
+            area.add_controller(raw);
+        }
     }
     area.add_controller(click);
 

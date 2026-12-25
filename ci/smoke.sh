@@ -10,7 +10,7 @@ if [[ "$(uname)" == Darwin ]]; then
   cache="$HOME/Library/Caches/jushot"
   screen() { screencapture -x "$out/$1.png"; }
   key() { osascript -e "tell application \"System Events\" to key code $([[ $1 == enter ]] && echo 36 || echo 53)"; }
-  drag() { cliclick -w 60 "dd:$1,$2" "dm:$(( ($1+$3)/2 )),$(( ($2+$4)/2 ))" "dm:$3,$4" "du:$3,$4" "w:500"; }
+  drag() { cliclick -w 60 "dd:$1,$2" "dm:$(( ($1+$3)/2 )),$(( ($2+$4)/2 ))" "dm:$3,$4" "du:$3,$4"; }
 else
   shots="$(cygpath "$(powershell -NoProfile -c '[Environment]::GetFolderPath("MyPictures")' | tr -d '\r')")/Screenshots"
   videos="$(cygpath "$(powershell -NoProfile -c '[Environment]::GetFolderPath("MyVideos")' | tr -d '\r')")/Jushot"
@@ -36,7 +36,7 @@ mkdir -p "$config"
 printf 'audio=off\nfps=30\ncountdown=0\nencoder=cpu\ncodec=h264\nindicator=true\n' > "$config/recording.conf"
 
 # Keep the resident's messages, which a normal launch discards.
-JUSHOT_TRACE_EVENTS=1 "$jushot" --warm > "$out/resident.log" 2>&1 &
+"$jushot" --warm > "$out/resident.log" 2>&1 & resident=$!
 sleep 5
 
 "$jushot" --all-monitors --output save
@@ -66,9 +66,16 @@ sleep 3; screen review
 sleep 8; screen gui
 if kill -0 $gui; then echo "ok: main window open"; kill $gui; else echo "FAILED: main window"; cat "$out/gui.log"; failed=1; fi
 
-"$jushot" --quit; sleep 2
-if "$jushot" --stop-recording && [[ "$(uname)" == Darwin ]] && pgrep -x jushot; then
+# Quitting also has to work while a capture is open.
+"$jushot" --annotate; sleep 3
+"$jushot" --quit
+for _ in $(seq 1 40); do kill -0 $resident 2>/dev/null || break; sleep 0.25; done
+if kill -0 $resident 2>/dev/null; then
   echo "FAILED: resident still runs after --quit"; failed=1
+  [[ "$(uname)" == Darwin ]] && sample jushot 2 2>/dev/null | head -80
+  kill $resident
+else
+  echo "ok: quit"
 fi
 cp "$shots"/Jushot_*.png "$videos"/Jushot_*.mp4 "$cache"/*.log "$out/" 2>/dev/null
 for video in "$out"/*.mp4; do
