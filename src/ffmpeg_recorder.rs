@@ -403,11 +403,15 @@ mod tests {
         if !have_ffmpeg() { return; }
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("Jushot_it's.mp4");
-        let mut recorder = Recorder::start(plan(output.clone(), true)).unwrap();
-        let recorded = |recorder: &mut Recorder, time| {
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("ffmpeg.log");
+        let mut recorder = Recorder::start(Plan { log: Some(log.clone()), ..plan(output.clone(), true) }).unwrap();
+        #[track_caller]
+        fn recorded_for(recorder: &mut Recorder, time: Duration, log: &Path) {
             std::thread::sleep(time);
-            assert_eq!(recorder.try_wait().unwrap(), None);
-        };
+            assert_eq!(recorder.try_wait().unwrap(), None, "{}", fs::read_to_string(log).unwrap_or_default());
+        }
+        let recorded = |recorder: &mut Recorder, time: Duration| recorded_for(recorder, time, &log);
         recorded(&mut recorder, Duration::from_millis(1500));
         assert!(recorder.pause());
         assert!(!recorder.pause());
