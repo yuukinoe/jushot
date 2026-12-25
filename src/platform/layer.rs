@@ -75,7 +75,7 @@ impl LayerShell for ApplicationWindow {
             let window = window.downgrade();
             surface.connect_layout(move |_, _, _| {
                 let window = window.clone();
-                glib::idle_add_local_once(move || {
+                before_drawing(move || {
                     if let Some(window) = window.upgrade().filter(|window| window.is_mapped()) { place(&window); }
                 });
             });
@@ -84,7 +84,7 @@ impl LayerShell for ApplicationWindow {
             place(window);
             // GTK finishes its own placement after this signal.
             let window = window.downgrade();
-            glib::idle_add_local_once(move || {
+            before_drawing(move || {
                 let Some(window) = window.upgrade().filter(|window| window.is_mapped()) else { return; };
                 place(&window);
                 if let (Some(state), Some(surface)) = (state(&window), window.surface()) {
@@ -107,6 +107,16 @@ impl LayerShell for ApplicationWindow {
     fn set_monitor_name(&self, name: &str) {
         update(self, |state| state.monitor = Some(name.to_owned()));
     }
+}
+
+/// Run on the next turn of the main loop, before windows are drawn. An
+/// ordinary idle callback would wait until all drawing is done.
+fn before_drawing(action: impl FnOnce() + 'static) {
+    let mut action = Some(action);
+    glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+        if let Some(action) = action.take() { action(); }
+        glib::ControlFlow::Break
+    });
 }
 
 fn place(window: &ApplicationWindow) {

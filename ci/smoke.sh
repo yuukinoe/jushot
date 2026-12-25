@@ -8,6 +8,8 @@ failed=0
 if [[ "$(uname)" == Darwin ]]; then
   shots="$HOME/Pictures/Screenshots"; videos="$HOME/Movies/Jushot"; config="$HOME/.config/jushot"
   cache="$HOME/Library/Caches/jushot"
+  # The machine has no GPU, and OpenGL emulation takes a second per frame.
+  export GSK_RENDERER=cairo
   screen() { screencapture -x "$out/$1.png"; }
   key() { osascript -e "tell application \"System Events\" to key code $([[ $1 == enter ]] && echo 36 || echo 53)"; }
   drag() { cliclick -w 60 "dd:$1,$2" "dm:$(( ($1+$3)/2 )),$(( ($2+$4)/2 ))" "dm:$3,$4" "du:$3,$4"; }
@@ -51,9 +53,10 @@ check "dragged region saved" "$shots" png 2 10
 key enter
 check "annotated capture finished with Enter" "$shots" png 3 10
 
-"$jushot" --output save; sleep 3; key escape; sleep 1; screen after-escape
+"$jushot" --output save; sleep 3; screen before-escape; key escape; sleep 1; screen after-escape
 "$jushot" --pin; sleep 3; drag 150 150 500 400; sleep 2; screen pin
 "$jushot" --history; sleep 3; screen history
+[[ "$(uname)" == Darwin ]] && { ps -o pid,pcpu,time,command -p $resident; sample jushot 1 2>/dev/null | cut -c1-160 | sed -n 20,70p; } # TEMPORARY
 
 "$jushot" --record; sleep 3; screen record
 key enter; sleep 6; screen recording

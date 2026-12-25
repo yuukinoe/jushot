@@ -61,9 +61,11 @@ pub fn become_resident(app: &gtk::Application) -> Result<Option<super::ipc::Serv
     let dir = super::cache_dir().context("no folder for the resident address")?;
     let server = super::ipc::serve(&dir, |(action, parameter)| {
         // Not `invoke`: until the main loop runs, that would call GTK on the
-        // thread that received the request.
-        gtk::glib::idle_add_once(move || {
-            current().activate_action(&action, parameter.map(|value| value.to_variant()).as_ref());
+        // thread that received the request. The priority is above drawing, so
+        // a slow window cannot hold up --stop-recording or --quit.
+        gtk::glib::idle_add_full(gtk::glib::Priority::DEFAULT, move || {
+            current().activate_action(&action, parameter.as_deref().map(|value| value.to_variant()).as_ref());
+            gtk::glib::ControlFlow::Break
         });
     })?;
     if server.is_some() { app.register(None::<&gtk::gio::Cancellable>)?; }
