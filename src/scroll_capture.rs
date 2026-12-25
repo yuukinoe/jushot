@@ -7,7 +7,7 @@
 use crate::state::{AppState, GlobalRect, Monitor};
 use anyhow::{anyhow, ensure, Context, Result};
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow};
+use gtk::ApplicationWindow;
 use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use image::RgbaImage;
 use std::cell::{Cell, RefCell};

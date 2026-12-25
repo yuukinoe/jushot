@@ -18,6 +18,8 @@ mod overlay;
 mod picker;
 mod pin;
 mod history;
+mod gui;
+mod session_signal;
 mod ocr;
 mod recording;
 mod state;
@@ -114,6 +116,7 @@ const ANNOTATE_ARG: &str = "--annotate";
 const PRESET_ARG: &str = "--preset";
 const SCROLL_ARG: &str = "--scroll";
 const COMPARE_ARG: &str = "--compare";
+const GUI_ARG: &str = "--gui";
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
@@ -127,8 +130,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("jushot {}\n\nUsage: jushot [--output save|clipboard|both] [--annotate] [--delay N]\n       jushot --record | --ocr | --pin | --history | --scroll\n       jushot --all-monitors [--output save|clipboard|both]\n       jushot --open-with PROGRAM [--all-monitors]\n       jushot --compare [LEFT.png RIGHT.png]\n       jushot --preset NAME [--output save|clipboard|both] [--delay N]\n       jushot --list-presets\n       jushot --stop-recording | --pause-recording | --resume-recording\n       jushot --warm | --quit\n\nScreenshots default to --output both. The selected mode is passed to the resident for every capture.\n--no-save is a legacy alias for --output clipboard.\nEnter completes captures; Ctrl+S saves a PNG.", env!("CARGO_PKG_VERSION"));
+        println!("jushot {}\n\nUsage: jushot [--output save|clipboard|both] [--annotate] [--delay N]\n       jushot --gui\n       jushot --record | --ocr | --pin | --history | --scroll\n       jushot --all-monitors [--output save|clipboard|both]\n       jushot --open-with PROGRAM [--all-monitors]\n       jushot --compare [LEFT.png RIGHT.png]\n       jushot --preset NAME [--output save|clipboard|both] [--delay N]\n       jushot --list-presets\n       jushot --stop-recording | --pause-recording | --resume-recording\n       jushot --warm | --quit\n\nScreenshots default to --output both. The selected mode is passed to the resident for every capture.\n--no-save is a legacy alias for --output clipboard.\nEnter completes captures; Ctrl+S saves a PNG.", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    // The main window is its own process. It starts captures through the same
+    // command line, so nothing below this point runs in it.
+    if args.iter().any(|a| a == GUI_ARG) {
+        anyhow::ensure!(args.len() == 2, "--gui cannot be combined with other options");
+        return gui::run();
     }
     // Image comparison is an independent GTK window, not a capture session.
     // Its own application ID allows opening it while the resident is active.
@@ -563,6 +572,7 @@ fn activate_session_with_options(app: &gtk::Application, mode: SessionMode, outp
     if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
+    session_signal::hold_while(session_in_progress);
     profiling::reset(match mode {
         SessionMode::Screenshot => "screenshot activation received",
         SessionMode::ColorPicker => "color picker activation received",
@@ -582,6 +592,12 @@ fn activate_session_with_options(app: &gtk::Application, mode: SessionMode, outp
     } else {
         start_session_checked(app, mode, output_mode, pin_on_capture, annotate, all_monitors, open_with);
     }
+}
+
+/// A scrolling capture and a recording both outlive the selection overlay.
+fn session_in_progress() -> bool {
+    SESSION_ACTIVE.load(Ordering::SeqCst) || recording::is_active() ||
+        gtk::Window::list_toplevels().iter().any(|w| w.widget_name() == "jushot-scroll-controller")
 }
 
 fn start_session_checked(app: &gtk::Application, mode: SessionMode, output_mode: OutputMode,

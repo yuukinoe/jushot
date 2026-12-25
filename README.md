@@ -140,6 +140,35 @@ History is limited to 100 actions and is scoped to the current screenshot.
 Right-click cancels the current operation, or closes jushot when idle.
 Deleting a numbered step renumbers the remaining steps.
 
+## Main window (`jushot --gui`)
+
+```sh
+jushot --gui
+```
+
+Opens a ShareX-style window with every tool in one sidebar and your saved
+captures beside it. Without `--gui`, jushot behaves as before.
+
+- **Capture and tools:** region, all monitors, annotate, scrolling capture,
+  OCR, pin, screen recording, color picker and image comparison. The window
+  hides while a capture runs and returns when it has ended.
+- **After capture** and **Delay** sit under the grid: save and copy, save only,
+  copy only, or save and open, after 0, 1, 3, 5 or 10 seconds.
+- **Captures:** search by name and filter by type. Click a capture to open it,
+  copy the image or its path, show it in its folder, or move it to the trash.
+  Double-click opens it. Ctrl+click a second image to compare two.
+- **Settings:** the window's own choices are kept in
+  `gui.conf`, beside the other settings. The recording choices are the same ones the
+  recording toolbar uses.
+
+The window is drawn with [GPUI](https://www.gpui.rs/). On Linux it needs a
+working Vulkan or OpenGL driver, and its Wayland app ID is `com.jukis.jushot.gui`, for
+example for a Hyprland rule that makes it float. ShareX features that jushot
+has no equivalent for, such as uploads and global hotkeys, are not included.
+
+Building jushot now needs Rust 1.100 or newer. `nix develop` and `nix build`
+provide it; elsewhere, `rustup update stable` does.
+
 ## Simplified capture interface (v1.0.0-rc.10)
 
 The default screenshot toolbar shows **Select**, **Edit**, **Draw**, **Color**,

@@ -62,6 +62,10 @@ key enter; sleep 6; screen recording
 check "recording saved" "$videos" mp4 1 20
 sleep 3; screen review
 
+"$jushot" --gui > "$out/gui.log" 2>&1 & gui=$!
+sleep 8; screen gui
+if kill -0 $gui; then echo "ok: main window open"; kill $gui; else echo "FAILED: main window"; cat "$out/gui.log"; failed=1; fi
+
 "$jushot" --quit; sleep 2
 if "$jushot" --stop-recording && [[ "$(uname)" == Darwin ]] && pgrep -x jushot; then
   echo "FAILED: resident still runs after --quit"; failed=1

@@ -1,7 +1,7 @@
 //! Non-persistent on-screen reference windows. Pinning never saves a screenshot
 //! implicitly: the image exists only until its window is closed.
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow};
+use gtk::ApplicationWindow;
 use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use image::RgbaImage;
 use std::cell::Cell;
