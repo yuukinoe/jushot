@@ -11,14 +11,16 @@ use std::time::SystemTime;
 const MAX_ENTRIES: usize = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Image, Video, Animation }
-struct Entry {
-    path: PathBuf,
-    kind: Kind,
-    modified: SystemTime,
+pub(crate) enum Kind { Image, Video, Animation }
+pub(crate) struct Entry {
+    pub(crate) path: PathBuf,
+    pub(crate) kind: Kind,
+    pub(crate) modified: SystemTime,
+    pub(crate) bytes: u64,
     thumbnail: Option<image::RgbaImage>,
 }
-fn source_dirs() -> Vec<PathBuf> {
+/// The screenshot folder, then the video folder.
+pub(crate) fn source_dirs() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new(); };
     let videos = std::env::var_os("XDG_VIDEOS_DIR")
         .map(PathBuf::from).filter(|p| p.is_absolute())
@@ -30,7 +32,8 @@ fn is_ours(path: &Path) -> bool {
     // Only list captures using Jushot's own explicit filename prefix.
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("Jushot_"))
 }
-fn scan() -> Vec<Entry> {
+/// Saved captures, newest first, without decoding any of them.
+pub(crate) fn list_captures() -> Vec<Entry> {
     let mut files = Vec::new();
     for dir in source_dirs() {
         let Ok(read) = fs::read_dir(dir) else { continue; };
@@ -45,11 +48,15 @@ fn scan() -> Vec<Entry> {
             };
             let Ok(meta) = item.metadata() else { continue; };
             if !meta.is_file() || meta.len() == 0 { continue; }
-            files.push(Entry { path, kind, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), thumbnail: None });
+            files.push(Entry { path, kind, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), bytes: meta.len(), thumbnail: None });
         }
     }
     files.sort_by(|a,b| b.modified.cmp(&a.modified).then_with(|| b.path.cmp(&a.path)));
     files.truncate(MAX_ENTRIES);
+    files
+}
+fn scan() -> Vec<Entry> {
+    let mut files = list_captures();
     // Thumbnail decoding happens on a worker, outside the GTK main loop.
     for entry in &mut files {
         if matches!(entry.kind, Kind::Image | Kind::Animation) {

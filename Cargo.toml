@@ -2,6 +2,7 @@
 name = "jushot"
 version = "1.0.0-rc.16"
 edition = "2021"
+rust-version = "1.100"
 description = "Native screenshot, annotation and screen recorder for Hyprland"
 license = "Apache-2.0"
 repository = "https://github.com/yuukinoe/jushot"
@@ -10,6 +11,10 @@ readme = "README.md"
 [dependencies]
 gtk4 = { version = "0.9", features = ["v4_8"] }
 gtk4-layer-shell = "0.4"
+# The `jushot --gui` window. runtime_shaders avoids needing Xcode's Metal
+# compiler on macOS; wayland/x11 only affect Linux.
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 anyhow = "1"
 chrono = "0.4"
 image = "0.25"
