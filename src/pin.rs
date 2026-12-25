@@ -1,15 +1,17 @@
 //! Non-persistent on-screen reference windows. Pinning never saves a screenshot
 //! implicitly: the image exists only until its window is closed.
 use gtk::prelude::*;
-use gtk::{Application, ApplicationWindow};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use gtk::ApplicationWindow;
+use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use image::RgbaImage;
 use std::cell::Cell;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::rc::Rc;
+
+#[cfg(not(target_os = "linux"))]
+use crate::platform::capture::cursor_position;
+#[cfg(target_os = "linux")]
+use crate::windows::cursor_position;
 
 const NAME: &str = "jushot-pinned-reference";
 const MAX_WIDTH: f64 = 600.0;
@@ -35,45 +37,13 @@ fn drag_position(origin: DragOrigin, cursor: (f64, f64)) -> (i32, i32) {
     )
 }
 
-/// Query the Hyprland command socket directly rather than spawning `hyprctl`
-/// for every pointer movement. The response is a pair of global desktop
-/// coordinates, independent of GTK's moving widget-local coordinate system.
-fn cursor_socket_path() -> Option<PathBuf> {
-    let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
-    let path = PathBuf::from(runtime_dir).join("hypr").join(&signature).join(".socket.sock");
-    if path.exists() { Some(path) }
-    else {
-        let legacy = PathBuf::from("/tmp/hypr").join(signature).join(".socket.sock");
-        legacy.exists().then_some(legacy)
-    }
-}
-
-fn parse_cursor_response(response: &str) -> Option<(f64, f64)> {
-    let (x, y) = response.trim().split_once(',')?;
-    let (x, y) = (x.trim().parse::<f64>().ok()?, y.trim().parse::<f64>().ok()?);
-    (x.is_finite() && y.is_finite()).then_some((x, y))
-}
-
-fn hyprland_cursor() -> Option<(f64, f64)> {
-    let mut socket = UnixStream::connect(cursor_socket_path()?).ok()?;
-    // The compositor handles its command socket synchronously. Always apply
-    // a short deadline, and let the socket close on every code path.
-    socket.set_read_timeout(Some(Duration::from_millis(12))).ok()?;
-    socket.set_write_timeout(Some(Duration::from_millis(12))).ok()?;
-    socket.write_all(b"cursorpos").ok()?;
-    let mut response = String::new();
-    socket.take(128).read_to_string(&mut response).ok()?;
-    parse_cursor_response(&response)
-}
-
 fn set_pin_position(window: &ApplicationWindow, margins: (i32, i32)) {
     if window.margin(Edge::Left) != margins.0 { window.set_margin(Edge::Left, margins.0); }
     if window.margin(Edge::Top) != margins.1 { window.set_margin(Edge::Top, margins.1); }
 }
 
 fn pinned_windows() -> Vec<gtk::Window> {
-    Application::default().windows().into_iter()
+    crate::platform::instance::current().windows().into_iter()
         .filter(|w| w.widget_name() == NAME).collect()
 }
 
@@ -93,7 +63,7 @@ pub fn show(image: RgbaImage) {
 
 pub fn show_on_monitor(image: RgbaImage, monitor_name: Option<&str>) {
     if image.width() == 0 || image.height() == 0 { return; }
-    let app = Application::default();
+    let app = crate::platform::instance::current();
     let window = ApplicationWindow::new(&app);
     window.set_widget_name(NAME);
     window.init_layer_shell();
@@ -163,10 +133,10 @@ pub fn show_on_monitor(image: RgbaImage, monitor_name: Option<&str>) {
     header.append(&label);
 
     label.set_tooltip_text(Some("Drag the header or image to reposition"));
-    // Move from an *absolute* cursor origin. Poll Hyprland only while the
+    // Move from an *absolute* cursor origin. Poll the pointer only while the
     // gesture is active; reading GTK's drag offset while the window itself
     // moves creates feedback (half-speed movement, acceleration, or jumps).
-    // A fixed-origin GTK fallback is retained if Hyprland IPC is unavailable.
+    // A fixed-origin GTK fallback is retained if the pointer position is unavailable.
     for target in [label.clone().upcast::<gtk::Widget>(), picture.clone().upcast::<gtk::Widget>()] {
         let drag = gtk::GestureDrag::new();
         let active = Rc::new(Cell::new(false));
@@ -181,7 +151,7 @@ pub fn show_on_monitor(image: RgbaImage, monitor_name: Option<&str>) {
                 let Some(window) = window.upgrade() else { return; };
                 let margin = (window.margin(Edge::Left), window.margin(Edge::Top));
                 start_margin.set(margin);
-                let origin = hyprland_cursor().map(|cursor| DragOrigin { cursor, margin });
+                let origin = cursor_position().map(|cursor| DragOrigin { cursor, margin });
                 absolute_origin.set(origin);
                 active.set(true);
                 if origin.is_none() { return; }
@@ -192,7 +162,7 @@ pub fn show_on_monitor(image: RgbaImage, monitor_name: Option<&str>) {
                     if !active.get() { return gtk::glib::ControlFlow::Break; }
                     let Some(window) = window.upgrade() else { return gtk::glib::ControlFlow::Break; };
                     let Some(origin) = absolute_origin.get() else { return gtk::glib::ControlFlow::Break; };
-                    if let Some(cursor) = hyprland_cursor() {
+                    if let Some(cursor) = cursor_position() {
                         set_pin_position(&window, drag_position(origin, cursor));
                     }
                     gtk::glib::ControlFlow::Continue
@@ -277,14 +247,6 @@ mod tests {
         }
         assert_eq!(super::drag_position(origin, (700.0, 300.0)), (0, 0));
         assert_eq!(super::drag_position(origin, (f64::NAN, 500.0)), (56, 200));
-    }
-
-    #[test]
-    fn cursor_reply_parses_signed_global_coordinates() {
-        assert_eq!(super::parse_cursor_response("-1600, 225\n"), Some((-1600.0, 225.0)));
-        assert_eq!(super::parse_cursor_response("12.5, -31.25"), Some((12.5, -31.25)));
-        assert_eq!(super::parse_cursor_response("unknown request"), None);
-        assert_eq!(super::parse_cursor_response("nan, 23"), None);
     }
 
     #[test]

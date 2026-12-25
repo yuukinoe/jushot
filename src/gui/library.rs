@@ -1,5 +1,5 @@
 //! Saved captures shown in the grid, and their thumbnails.
-use super::launch::command;
+use crate::platform::command;
 use crate::history::{list_captures, Kind};
 use gpui::RenderImage;
 use image::RgbaImage;

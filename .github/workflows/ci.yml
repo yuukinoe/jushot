@@ -1,0 +1,67 @@
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop -c cargo test --locked
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: brew install gtk4 pkgconf ffmpeg dylibbundler cliclick
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked
+      # A failed test should not hide whether the program itself works.
+      - run: packaging/macos/bundle.sh
+        if: ${{ !cancelled() }}
+      - name: Use the app on a real desktop
+        if: ${{ !cancelled() }}
+        run: ci/smoke.sh "$PWD/dist/Jushot.app/Contents/MacOS/jushot" "$PWD/smoke"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: smoke-macos, path: smoke, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v7
+        with: { name: Jushot-macos-arm64, path: dist/*.zip }
+
+  windows:
+    runs-on: windows-latest
+    env:
+      PKG_CONFIG_PATH: C:\gtk\lib\pkgconfig
+      LIB: C:\gtk\lib
+      INCLUDE: C:\gtk\include;C:\gtk\include\cairo;C:\gtk\include\glib-2.0
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install GTK and FFmpeg
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download --repo wingtk/gvsbuild --pattern "GTK4_Gvsbuild_*_x64.zip" --output gtk.zip
+          7z x gtk.zip -oC:\gtk -y | Out-Null
+          Remove-Item gtk.zip
+          choco install ffmpeg -y --no-progress
+          "C:\gtk\bin" | Out-File -Append $env:GITHUB_PATH
+      - run: rustup update stable && rustup default stable
+        shell: bash
+      - run: cargo test --locked
+      - run: packaging/windows/bundle.ps1 -Gtk C:\gtk
+        if: ${{ !cancelled() }}
+        shell: pwsh
+      - name: Use the app on a real desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: ci/smoke.sh "$PWD/dist/jushot/jushot.exe" "$PWD/smoke"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: smoke-windows, path: smoke, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v7
+        with: { name: Jushot-windows-x86_64, path: dist/*.zip }

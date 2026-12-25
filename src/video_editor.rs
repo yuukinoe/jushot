@@ -9,7 +9,7 @@ use gtk::{Application, ApplicationWindow};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -65,7 +65,7 @@ fn time_at(x: f64, duration: f64, width: f64) -> f64 {
 }
 
 fn duration_from_ffprobe(path: &Path) -> Result<f64> {
-    let out = Command::new("ffprobe")
+    let out = crate::platform::command("ffprobe")
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
         .arg(path).output().context("ffprobe is not installed")?;
     if !out.status.success() { bail!("ffprobe could not read this recording"); }
@@ -95,7 +95,7 @@ fn render_trim(original: &Path, trim: TrimRange, cancel: &AtomicBool) -> Result<
     let log_file = fs::File::create(&log).context("Cannot create temporary encoding log")?;
     // Seek before the input for faster decoding; with re-encoding FFmpeg decodes
     // forward to the requested timestamp instead of just copying keyframes.
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::command("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-ss"])
         .arg(format!("{:.3}", trim.start))
         .arg("-i").arg(original)
@@ -152,6 +152,13 @@ fn render_trim(original: &Path, trim: TrimRange, cancel: &AtomicBool) -> Result<
     Ok(finished)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn copy_video_file(path: &Path) -> Result<()> {
+    arboard::Clipboard::new()?.set().file_list(&[path])?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn copy_video_file(path: &Path) -> Result<()> {
     let display = gtk::gdk::Display::default().context("No GTK display")?;
     let file = gtk::gio::File::for_path(path);
@@ -159,18 +166,6 @@ fn copy_video_file(path: &Path) -> Result<()> {
     let provider = gtk::gdk::ContentProvider::for_value(&files.to_value());
     display.clipboard().set_content(Some(&provider))?;
     Ok(())
-}
-
-fn open_externally(path: &Path) {
-    let path = path.to_path_buf();
-    // The app stays alive between captures, so reap helpers instead of
-    // accumulating child processes whose handles were dropped.
-    std::thread::spawn(move || {
-        if let Err(error) = Command::new("xdg-open").arg(&path).stdin(Stdio::null())
-            .stdout(Stdio::null()).stderr(Stdio::null()).status() {
-            eprintln!("jushot: cannot open {}: {error}", path.display());
-        }
-    });
 }
 
 fn create_button(label: &str, css: &str) -> gtk::Button {
@@ -192,6 +187,7 @@ fn styling() {
     let css = gtk::CssProvider::new();
     css.load_from_data(r#"
         window.jushot-review { background-color: #121419; color: #e9ebef; }
+        window.jushot-review headerbar { background: #1a1d24; color: inherit; border-color: #2b2f38; }
         box.jushot-review-root { padding: 14px 16px 14px; }
         label.jushot-title { color: #eceef2; font-size: 15px; font-weight: 650; }
         label.jushot-subtitle { color: #9299a7; font-size: 11px; }
@@ -270,7 +266,7 @@ fn show_ready(app: &Application, original: PathBuf, duration: f64) {
     header.append(&headings);
     let folder = create_button("Open folder", "jushot-quiet");
     let parent = original.parent().unwrap_or(&original).to_path_buf();
-    folder.connect_clicked(move |_| open_externally(&parent));
+    folder.connect_clicked(move |_| crate::platform::open_path(&parent));
     header.append(&folder);
     root.append(&header);
 
@@ -416,7 +412,7 @@ fn show_ready(app: &Application, original: PathBuf, duration: f64) {
     let displayed_file = Rc::new(RefCell::new(original.clone()));
     {
         let file = displayed_file.clone();
-        open.connect_clicked(move |_| open_externally(&file.borrow()));
+        open.connect_clicked(move |_| crate::platform::open_path(&file.borrow()));
     }
     {
         let file = displayed_file.clone();
@@ -609,6 +605,7 @@ fn show_ready(app: &Application, original: PathBuf, duration: f64) {
         });
     }
     window.present();
+    crate::platform::activate_app();
 }
 
 #[cfg(test)]

@@ -1,14 +1,17 @@
 use crate::state::Monitor;
 use anyhow::{bail, Context, Result};
 use image::RgbaImage;
-use libwayshot::reexport::Transform;
-use libwayshot::WayshotConnection;
 use std::sync::mpsc;
 use std::sync::{OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
-const WAYSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "linux"))]
+use crate::platform::capture as backend;
+#[cfg(target_os = "linux")]
+use crate::wlr_capture as backend;
+
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct CaptureRequest {
     monitors: Vec<Monitor>,
@@ -18,40 +21,11 @@ struct CaptureRequest {
 static CAPTURE_SERVICE: OnceLock<mpsc::Sender<CaptureRequest>> = OnceLock::new();
 static RESIDENT_MONITORS: OnceLock<RwLock<Vec<Monitor>>> = OnceLock::new();
 
-/// Reads the monitor layout directly from Wayland.
+/// Reads the monitor layout directly from the display server.
 pub fn get_monitors() -> Result<Vec<Monitor>> {
-    let connection = WayshotConnection::new().context("failed to query outputs through Wayland")?;
-    crate::profiling::mark("monitor Wayland connection created");
-    Ok(monitors_from_connection(&connection))
-}
-
-fn monitors_from_connection(connection: &WayshotConnection) -> Vec<Monitor> {
-    connection
-        .get_all_outputs()
-        .iter()
-        .map(|output| {
-            let physical = output.physical_size();
-            let logical = output.logical_size();
-            let position = output.logical_position();
-            let transform = transform_number(output.transform);
-            let rotated = matches!(transform, 1 | 3 | 5 | 7);
-            let scale = if rotated {
-                physical.width as f64 / logical.height.max(1) as f64
-            } else {
-                physical.width as f64 / logical.width.max(1) as f64
-            };
-
-            Monitor {
-                name: output.name.clone(),
-                x: position.x,
-                y: position.y,
-                width: physical.width as i32,
-                height: physical.height as i32,
-                scale,
-                transform,
-            }
-        })
-        .collect()
+    let connection = backend::connect().context("failed to query the monitor layout")?;
+    crate::profiling::mark("monitor connection created");
+    backend::monitors(&connection)
 }
 
 pub fn start_resident_capture_service() -> Result<()> {
@@ -62,16 +36,16 @@ pub fn start_resident_capture_service() -> Result<()> {
     let (request_sender, request_receiver) = mpsc::channel::<CaptureRequest>();
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let connection = match WayshotConnection::new()
-            .context("failed to initialize resident Wayland capture")
-        {
-            Ok(connection) => connection,
+        let ready = backend::connect()
+            .and_then(|connection| Ok((backend::monitors(&connection)?, connection)))
+            .context("failed to initialize resident screen capture");
+        let (monitors, connection) = match ready {
+            Ok(ready) => ready,
             Err(error) => {
                 let _ = ready_sender.send(Err(error));
                 return;
             }
         };
-        let monitors = monitors_from_connection(&connection);
         if ready_sender.send(Ok(monitors)).is_err() {
             return;
         }
@@ -83,7 +57,7 @@ pub fn start_resident_capture_service() -> Result<()> {
     });
 
     let monitors = ready_receiver
-        .recv_timeout(WAYSHOT_TIMEOUT)
+        .recv_timeout(CAPTURE_TIMEOUT)
         .context("resident capture service initialization timed out")??;
     RESIDENT_MONITORS
         .set(RwLock::new(monitors))
@@ -153,8 +127,8 @@ pub fn capture_fresh_outputs() -> Result<(Vec<Monitor>, RgbaImage)> {
         if changed || first.is_err() {
             // A resident Wayland connection may have stale output handles
             // across a hotplug. A new connection ensures fresh capture IDs.
-            let conn = WayshotConnection::new()
-                .context("failed to reconnect to Wayland after display change")?;
+            let conn = backend::connect()
+                .context("failed to reconnect after a display change")?;
             let image = capture_with_connection(&conn, &monitors)?;
             return Ok((monitors, image));
         }
@@ -163,22 +137,8 @@ pub fn capture_fresh_outputs() -> Result<(Vec<Monitor>, RgbaImage)> {
     Ok((cached, first?))
 }
 
-fn transform_number(transform: Transform) -> i32 {
-    match transform {
-        Transform::Normal => 0,
-        Transform::_90 => 1,
-        Transform::_180 => 2,
-        Transform::_270 => 3,
-        Transform::Flipped => 4,
-        Transform::Flipped90 => 5,
-        Transform::Flipped180 => 6,
-        Transform::Flipped270 => 7,
-        _ => 0,
-    }
-}
-
-/// Captures every output through jushot's direct wlr-screencopy backend and
-/// assembles the compositor buffers into one logical desktop canvas.
+/// Captures every output through the platform's backend (wlr-screencopy on
+/// Wayland) and assembles the buffers into one logical desktop canvas.
 pub fn capture_all_outputs(monitors: &[Monitor]) -> Result<RgbaImage> {
     if let Some(service) = CAPTURE_SERVICE.get() {
         let (reply, receiver) = mpsc::sync_channel(1);
@@ -196,7 +156,7 @@ pub fn capture_all_outputs(monitors: &[Monitor]) -> Result<RgbaImage> {
     thread::spawn(move || {
         let result = (|| {
             let connection =
-                WayshotConnection::new().context("failed to connect to Wayland for capture")?;
+                backend::connect().context("failed to connect for capture")?;
             capture_with_connection(&connection, &monitors)
         })();
         let _ = sender.send(result);
@@ -206,10 +166,10 @@ pub fn capture_all_outputs(monitors: &[Monitor]) -> Result<RgbaImage> {
 }
 
 fn capture_with_connection(
-    connection: &WayshotConnection,
+    connection: &backend::Connection,
     monitors: &[Monitor],
 ) -> Result<RgbaImage> {
-    let mut output_images = crate::wlr_capture::capture_outputs(connection)?;
+    let mut output_images = backend::capture_outputs(connection)?;
     let captures = monitors
         .iter()
         .map(|monitor| {
@@ -223,16 +183,16 @@ fn capture_with_connection(
 }
 
 fn receive_capture(receiver: mpsc::Receiver<Result<RgbaImage>>) -> Result<RgbaImage> {
-    match receiver.recv_timeout(WAYSHOT_TIMEOUT) {
+    match receiver.recv_timeout(CAPTURE_TIMEOUT) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             bail!(
-                "libwayshot capture timed out after {:.1}s",
-                WAYSHOT_TIMEOUT.as_secs_f64()
+                "screen capture timed out after {:.1}s",
+                CAPTURE_TIMEOUT.as_secs_f64()
             )
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            bail!("libwayshot capture worker stopped unexpectedly")
+            bail!("screen capture worker stopped unexpectedly")
         }
     }
 }

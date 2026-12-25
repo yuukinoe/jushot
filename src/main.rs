@@ -1,9 +1,14 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 // The crate on crates.io is named `gtk4`, but all our modules refer to it as
 // `gtk::...`. This old-style `extern crate` alias puts it in the extern
 // prelude under that name for the whole crate, so every `use gtk::...` below
 // (in this file and in overlay.rs/toolbar.rs/export.rs) resolves correctly
 // without having to rewrite every import site.
 extern crate gtk4 as gtk;
+
+// A console program flashes a terminal window whenever a shortcut starts it.
+// `platform::init_process` attaches to the terminal when there is one.
 
 mod animation;
 mod capture;
@@ -19,7 +24,13 @@ mod ocr;
 mod recording;
 mod state;
 mod toolbar;
+#[cfg(target_os = "linux")]
 mod wlr_capture;
+#[cfg(target_os = "linux")]
+mod wf_recorder;
+#[cfg(any(test, not(target_os = "linux")))]
+mod ffmpeg_recorder;
+mod platform;
 mod windows;
 mod video_editor;
 mod presets;
@@ -81,11 +92,10 @@ use gtk::prelude::*;
 use state::{AppState, OutputMode, SessionMode};
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const APP_ID: &str = "com.jukis.jushot";
 const RESIDENT_ARG: &str = "--resident";
 const WARM_ARG: &str = "--warm";
 const QUIT_ARG: &str = "--quit";
@@ -111,6 +121,7 @@ static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PROFILE_REPEAT_USED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
+    platform::init_process();
     configure_gsk_renderer();
     profiling::init();
     let args: Vec<_> = std::env::args_os().collect();
@@ -291,7 +302,7 @@ fn capture_delay_seconds(args: &[std::ffi::OsString]) -> Result<Option<u64>> {
 }
 
 fn configure_gsk_renderer() {
-    if std::env::var_os("GSK_RENDERER").is_none() {
+    if cfg!(target_os = "linux") && std::env::var_os("GSK_RENDERER").is_none() {
         // GTK otherwise selects Vulkan on current NVIDIA systems. Large
         // fullscreen MemoryTextures can then develop randomly tinted tiles
         // and make pointer-driven redraws stall. OpenGL keeps the rendering
@@ -302,65 +313,41 @@ fn configure_gsk_renderer() {
 }
 
 fn recording_action(name: &str) -> Result<()> {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.register(None::<&gtk::gio::Cancellable>)?;
-    if app.is_remote() {
-        app.activate_action(name, None);
-        std::mem::forget(app);
-    }
+    platform::instance::send(name, None)?;
     Ok(())
 }
 
 fn quit_resident() -> Result<()> {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.register(None::<&gtk::gio::Cancellable>)?;
-    if app.is_remote() {
-        app.activate_action("quit", None);
-        // A registered remote GApplication normally expects to enter
-        // g_application_run(). This tiny one-shot client exits immediately,
-        // so leave cleanup to the process instead of producing a GLib warning.
-        std::mem::forget(app);
-    }
+    platform::instance::send("quit", None)?;
     Ok(())
+}
+
+/// The resident's action, and its parameter, for one capture request.
+fn session_action(mode: SessionMode, output_mode: OutputMode, pin_on_capture: bool, show_history: bool,
+    annotate: bool, all_monitors: bool, open_with: Option<&str>) -> (&'static str, Option<String>) {
+    if show_history { return ("history", None); }
+    if pin_on_capture { return ("pin", None); }
+    if mode == SessionMode::Screenshot && (all_monitors || open_with.is_some()) {
+        return ("screenshot-request", Some(capture_request(output_mode, all_monitors, annotate, open_with)));
+    }
+    if annotate { return ("annotate-output", Some(output_mode.as_arg().into())); }
+    match mode {
+        SessionMode::Screenshot => ("screenshot-output", Some(output_mode.as_arg().into())),
+        SessionMode::ColorPicker => ("color-picker", None),
+        SessionMode::Recording => ("record", None),
+        SessionMode::Ocr => ("ocr", None),
+        SessionMode::Scrolling => ("scroll", None),
+    }
 }
 
 fn activate_or_start_resident(mode: SessionMode, output_mode: OutputMode, pin_on_capture: bool, show_history: bool, annotate: bool,
     all_monitors: bool, open_with: Option<String>) -> Result<()> {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
-    profiling::mark("GTK application created");
-    app.register(None::<&gtk::gio::Cancellable>)?;
-    profiling::mark("application registered");
-    if app.is_remote() {
-        if show_history { app.activate_action("history", None); }
-        else if pin_on_capture { app.activate_action("pin", None); }
-        else if mode == SessionMode::Screenshot && (all_monitors || open_with.is_some()) {
-            use gtk::glib::prelude::ToVariant;
-            let request = capture_request(output_mode, all_monitors, annotate, open_with.as_deref());
-            app.activate_action("screenshot-request", Some(&request.to_variant()));
-        }
-        else if annotate || mode == SessionMode::Screenshot {
-            use gtk::glib::prelude::ToVariant;
-            let action = if annotate { "annotate-output" } else { "screenshot-output" };
-            app.activate_action(action, Some(&output_mode.as_arg().to_variant()));
-        }
-        else { match mode {
-            SessionMode::ColorPicker => app.activate_action("color-picker", None),
-            SessionMode::Recording => app.activate_action("record", None),
-            SessionMode::Ocr => app.activate_action("ocr", None),
-            SessionMode::Scrolling => app.activate_action("scroll", None),
-            SessionMode::Screenshot => unreachable!(),
-        }}
+    let (action, parameter) = session_action(mode, output_mode, pin_on_capture, show_history, annotate,
+        all_monitors, open_with.as_deref());
+    if platform::instance::send(action, parameter.as_deref())? {
         profiling::mark("resident process activated");
-        // See quit_resident(): this client intentionally never enters the GTK
-        // main loop and the process is about to exit.
-        std::mem::forget(app);
         return Ok(());
     }
-
-    // This short-lived client temporarily owns APP_ID after registration.
-    // Drop it before starting the resident process so the latter can become
-    // the primary GTK application.
-    drop(app);
 
     // AppImage sets APPIMAGE to the original bundle. Starting that path gives
     // the resident process its own mount lifetime; spawning current_exe()
@@ -369,7 +356,7 @@ fn activate_or_start_resident(mode: SessionMode, output_mode: OutputMode, pin_on
         Some(appimage) => appimage.into(),
         None => std::env::current_exe().context("failed to locate the jushot executable")?,
     };
-    let mut command = Command::new(executable);
+    let mut command = platform::command(executable);
     command
         .arg(RESIDENT_ARG)
         .stdin(Stdio::null())
@@ -401,9 +388,18 @@ fn activate_or_start_resident(mode: SessionMode, output_mode: OutputMode, pin_on
     Ok(())
 }
 
+/// A resident that just started may not accept requests yet.
+fn send_when_ready(action: &str, parameter: Option<&str>) -> Result<()> {
+    for _ in 0..50 {
+        if platform::instance::send(action, parameter)? { return Ok(()); }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    anyhow::bail!("the running jushot does not respond; try jushot --quit")
+}
+
 fn run_resident(initial_mode: SessionMode, initial_output: OutputMode, initial_pin: bool, initial_history: bool, initial_annotate: bool,
     initial_all: bool, initial_viewer: Option<String>, warm_only: bool) -> Result<()> {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let app = platform::instance::application();
     let quit = gtk::gio::SimpleAction::new("quit", None);
     {
         let app = app.clone();
@@ -537,37 +533,21 @@ fn run_resident(initial_mode: SessionMode, initial_output: OutputMode, initial_p
     resume_recording.connect_activate(move |_, _| recording::resume());
     app.add_action(&resume_recording);
 
-    app.register(None::<&gtk::gio::Cancellable>)?;
-    if app.is_remote() {
+    let Some(_resident) = platform::instance::become_resident(&app)? else {
+        // Another launch became the resident in the meantime.
         if warm_only { return Ok(()); }
-        if initial_history { app.activate_action("history", None); }
-        else if initial_pin { app.activate_action("pin", None); }
-        else if initial_mode == SessionMode::Screenshot && (initial_all || initial_viewer.is_some()) {
-            use gtk::glib::prelude::ToVariant;
-            let request = capture_request(initial_output, initial_all, initial_annotate, initial_viewer.as_deref());
-            app.activate_action("screenshot-request", Some(&request.to_variant()));
-        }
-        else if initial_annotate || initial_mode == SessionMode::Screenshot {
-            use gtk::glib::prelude::ToVariant;
-            let action = if initial_annotate { "annotate-output" } else { "screenshot-output" };
-            app.activate_action(action, Some(&initial_output.as_arg().to_variant()));
-        }
-        else { match initial_mode {
-            SessionMode::ColorPicker => app.activate_action("color-picker", None),
-            SessionMode::Recording => app.activate_action("record", None),
-            SessionMode::Ocr => app.activate_action("ocr", None),
-            SessionMode::Scrolling => app.activate_action("scroll", None),
-            SessionMode::Screenshot => unreachable!(),
-        }}
+        let (action, parameter) = session_action(initial_mode, initial_output, initial_pin, initial_history,
+            initial_annotate, initial_all, initial_viewer.as_deref());
+        send_when_ready(action, parameter.as_deref())?;
         return Ok(());
-    }
+    };
 
     // Keep the primary process alive after all overlay windows are closed.
     // GTK/GDK, themes and Wayland globals stay warm for the next invocation.
     let _hold = app.hold();
     let _ = gtk::gdk::Display::default();
     capture::start_resident_capture_service()?;
-    profiling::mark("resident Wayland capture service ready");
+    profiling::mark("resident capture service ready");
     profiling::mark("resident GTK/GDK process ready");
 
     let empty: [&str; 0] = [];
@@ -600,6 +580,7 @@ fn activate_session_with_options(app: &gtk::Application, mode: SessionMode, outp
         SessionMode::Ocr => "OCR selection activation received",
         SessionMode::Scrolling => "scrolling selection activation received",
     });
+    platform::remember_focus();
     // Layer-shell pins would otherwise be visible in the captured pixels.
     // Hide before capture and yield to Wayland so compositor frames update.
     let had_pins = pin::hide_all();
@@ -623,6 +604,7 @@ fn start_session_checked(app: &gtk::Application, mode: SessionMode, output_mode:
     pin_on_capture: bool, annotate: bool, all_monitors: bool, open_with: Option<String>) {
     if let Err(error) = start_capture_session(app, mode, output_mode, pin_on_capture, annotate, all_monitors, open_with) {
         eprintln!("jushot: {error:#}");
+        export::notify(&format!("{error:#}"));
         overlay::recycle_session_windows();
         pin::show_all();
         SESSION_ACTIVE.store(false, Ordering::SeqCst);
@@ -643,7 +625,7 @@ fn start_capture_session(
     let (monitors, full_image) = capture::capture_fresh_outputs()?;
     profiling::mark("all outputs captured");
     if monitors.is_empty() {
-        anyhow::bail!("Wayland reported no monitors");
+        anyhow::bail!("No monitors found");
     }
 
     if all_monitors {
@@ -763,7 +745,7 @@ pub fn finish_session(state: &Rc<RefCell<AppState>>) {
 }
 
 fn close_all_windows() {
-    let app = gtk::Application::default();
+    let app = crate::platform::instance::current();
     for window in app.windows() {
         window.close();
     }
@@ -772,6 +754,19 @@ fn close_all_windows() {
 #[cfg(test)]
 mod viewer_cli_tests {
     use super::*;
+
+    #[test]
+    fn every_session_maps_to_one_resident_action() {
+        let action = |mode, pin, history, annotate, all| session_action(mode, OutputMode::Save, pin, history, annotate, all, None);
+        use SessionMode::*;
+        assert_eq!(action(Screenshot, false, false, false, false), ("screenshot-output", Some("save".into())));
+        assert_eq!(action(Screenshot, false, false, true, false), ("annotate-output", Some("save".into())));
+        assert_eq!(action(Screenshot, false, false, false, true), ("screenshot-request", Some("save\t1\t0\t".into())));
+        assert_eq!(action(Screenshot, true, false, false, false), ("pin", None));
+        assert_eq!(action(Screenshot, false, true, false, false), ("history", None));
+        assert_eq!(action(Recording, false, false, false, false), ("record", None));
+        assert_eq!(action(Ocr, false, false, false, false), ("ocr", None));
+    }
 
     #[test]
     fn request_roundtrips_full_desktop_and_viewer() {

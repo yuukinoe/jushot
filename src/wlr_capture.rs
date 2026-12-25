@@ -1,3 +1,4 @@
+use crate::state::Monitor;
 use anyhow::{bail, Context, Result};
 use image::RgbaImage;
 use libwayshot::output::OutputInfo;
@@ -15,6 +16,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
+
+pub type Connection = WayshotConnection;
 
 #[derive(Clone, Copy, Debug)]
 struct FrameFormat {
@@ -68,7 +71,54 @@ delegate_noop!(CaptureState: ignore WlShmPool);
 delegate_noop!(CaptureState: ignore WlBuffer);
 delegate_noop!(CaptureState: ignore ZwlrScreencopyManagerV1);
 
-pub fn capture_outputs(connection: &WayshotConnection) -> Result<Vec<(String, RgbaImage)>> {
+pub fn connect() -> Result<Connection> {
+    WayshotConnection::new().context("cannot connect to Wayland")
+}
+
+pub fn monitors(connection: &Connection) -> Result<Vec<Monitor>> {
+    Ok(connection
+        .get_all_outputs()
+        .iter()
+        .map(|output| {
+            let physical = output.physical_size();
+            let logical = output.logical_size();
+            let position = output.logical_position();
+            let transform = transform_number(output.transform);
+            let rotated = matches!(transform, 1 | 3 | 5 | 7);
+            let scale = if rotated {
+                physical.width as f64 / logical.height.max(1) as f64
+            } else {
+                physical.width as f64 / logical.width.max(1) as f64
+            };
+
+            Monitor {
+                name: output.name.clone(),
+                x: position.x,
+                y: position.y,
+                width: physical.width as i32,
+                height: physical.height as i32,
+                scale,
+                transform,
+            }
+        })
+        .collect())
+}
+
+fn transform_number(transform: Transform) -> i32 {
+    match transform {
+        Transform::Normal => 0,
+        Transform::_90 => 1,
+        Transform::_180 => 2,
+        Transform::_270 => 3,
+        Transform::Flipped => 4,
+        Transform::Flipped90 => 5,
+        Transform::Flipped180 => 6,
+        Transform::Flipped270 => 7,
+        _ => 0,
+    }
+}
+
+pub fn capture_outputs(connection: &Connection) -> Result<Vec<(String, RgbaImage)>> {
     std::thread::scope(|scope| {
         let jobs = connection
             .get_all_outputs()

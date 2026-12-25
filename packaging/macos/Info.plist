@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.jukis.jushot</string>
+  <key>CFBundleName</key><string>Jushot</string>
+  <key>CFBundleExecutable</key><string>jushot</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key><string>@MINIMUM@</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Jushot records your microphone when you choose Mic or Mix audio for a screen recording.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Jushot records desktop sound when you choose Desktop or Mix audio for a screen recording.</string>
+</dict>
+</plist>

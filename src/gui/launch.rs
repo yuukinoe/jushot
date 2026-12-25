@@ -1,8 +1,9 @@
 //! Starts captures by running this same executable with its normal flags, so
 //! the window needs no capture code and behaves like the command line.
+use crate::platform::command;
 use super::settings::{AfterCapture, GuiSettings};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool { Region, FullScreen, Annotate, Scrolling, Text, Pin, Record, ColorPicker }
@@ -94,19 +95,6 @@ fn read_log(mut log: std::fs::File) -> Option<String> {
     let line = text.lines().map(str::trim).find(|line| line.starts_with("Error:"))
         .or_else(|| text.lines().map(str::trim).find(|line| !line.is_empty()))?;
     Some(line.trim_start_matches("Error:").trim().to_owned())
-}
-
-/// Like `Command::new`, without a console window flashing up on Windows.
-pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
-    let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
 }
 
 #[cfg(test)]

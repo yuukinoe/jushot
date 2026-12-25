@@ -1,6 +1,7 @@
 # jushot
 
-Screenshot, annotation, OCR, scrolling capture, comparison and screen recording tool for Hyprland.
+Screenshot, annotation, OCR, scrolling capture, comparison and screen recording tool for Hyprland,
+macOS and Windows.
 
 jushot supports multi-monitor selections, rectangles, arrows, text,
 pixelation, Gaussian blur, window-aware selection, numbered steps, and pixel color picking. Capture is handled by
@@ -25,6 +26,53 @@ Build the Nix package:
 ```sh
 nix build
 ./result/bin/jushot
+```
+
+## macOS and Windows
+
+All commands and options below work on macOS and Windows too. The differences:
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Screenshots | `~/Pictures/Screenshots` | `~/Pictures/Screenshots` | `Screenshots` in your Pictures folder |
+| Recordings | `~/Videos/Jushot` | `~/Movies/Jushot` | `Jushot` in your Videos folder |
+| Settings | `~/.config/jushot` | `~/.config/jushot` | `%APPDATA%\jushot` |
+| Recorder | wf-recorder | FFmpeg | FFmpeg |
+| GPU encoders | NVENC, VAAPI | VideoToolbox | NVENC, Quick Sync, AMF |
+
+- **FFmpeg** is needed for recording, trimming and animations:
+  `brew install ffmpeg` or `winget install Gyan.FFmpeg`.
+- **macOS permissions:** the first capture asks for *Screen & System Audio
+  Recording*. Allow it, run `jushot --quit`, and capture again. The *Mic* and
+  *Mix* audio modes also ask for the microphone. Desktop audio needs macOS 14.6.
+- **Pausing** a recording leaves no gap: the parts are joined when it stops.
+- **Shortcuts:** there is no compositor configuration to bind keys in. Use the
+  Shortcuts app on macOS (*Run Shell Script*), or a shortcut file with a
+  *Shortcut key* on Windows, to run for example `jushot --annotate`.
+- The review window cannot play the video inside when GTK was built without
+  GStreamer, which is the case for Homebrew and gvsbuild. **Open file** and
+  trimming still work.
+
+Every CI run attaches ready-to-use builds, `Jushot-macos-arm64` and
+`Jushot-windows-x86_64`. They are not signed with a developer certificate, so
+macOS and Windows warn on the first start.
+
+To build on macOS:
+
+```sh
+brew install gtk4 pkgconf ffmpeg dylibbundler
+cargo build --release          # target/release/jushot
+packaging/macos/bundle.sh      # dist/Jushot.app, with GTK inside
+```
+
+To build on Windows, install Rust (MSVC) and unpack a `GTK4_Gvsbuild_*_x64.zip`
+from [gvsbuild](https://github.com/wingtk/gvsbuild/releases) to `C:\gtk`:
+
+```powershell
+$env:PATH = "C:\gtk\bin;$env:PATH"
+$env:PKG_CONFIG_PATH = "C:\gtk\lib\pkgconfig"
+$env:LIB = "C:\gtk\lib;$env:LIB"
+packaging\windows\bundle.ps1   # dist\jushot, with GTK inside
 ```
 
 ## Usage
@@ -110,16 +158,16 @@ captures beside it. Without `--gui`, jushot behaves as before.
   copy the image or its path, show it in its folder, or move it to the trash.
   Double-click opens it. Ctrl+click a second image to compare two.
 - **Settings:** the window's own choices are kept in
-  `~/.config/jushot/gui.conf`. The recording choices are the same ones the
+  `gui.conf`, beside the other settings. The recording choices are the same ones the
   recording toolbar uses.
 
-The window is drawn with [GPUI](https://www.gpui.rs/) and needs a working
-Vulkan or OpenGL driver. Its Wayland app ID is `com.jukis.jushot.gui`, for
+The window is drawn with [GPUI](https://www.gpui.rs/). On Linux it needs a
+working Vulkan or OpenGL driver, and its Wayland app ID is `com.jukis.jushot.gui`, for
 example for a Hyprland rule that makes it float. ShareX features that jushot
 has no equivalent for, such as uploads and global hotkeys, are not included.
 
 Building jushot now needs Rust 1.100 or newer. `nix develop` and `nix build`
-provide it.
+provide it; elsewhere, `rustup update stable` does.
 
 ## Simplified capture interface (v1.0.0-rc.10)
 

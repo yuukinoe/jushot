@@ -80,7 +80,7 @@ pub fn render(input: &Path, start: f64, length: f64, format: AnimationFormat,
             .tempfile().context("Cannot create temporary GIF palette")?)
     } else { None };
     if let Some(palette) = &palette {
-        let mut pass = Command::new("ffmpeg");
+        let mut pass = crate::platform::command("ffmpeg");
         pass.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-ss"])
             .arg(format!("{start:.3}"))
             .arg("-i").arg(input).arg("-t").arg(format!("{length:.3}"))
@@ -93,7 +93,7 @@ pub fn render(input: &Path, start: f64, length: f64, format: AnimationFormat,
             return Err(error).context("GIF palette generation failed");
         }
     }
-    let mut command = Command::new("ffmpeg");
+    let mut command = crate::platform::command("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-ss"])
         .arg(format!("{start:.3}"))
         .arg("-i").arg(input);

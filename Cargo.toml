@@ -3,14 +3,13 @@ name = "jushot"
 version = "1.0.0-rc.16"
 edition = "2021"
 rust-version = "1.100"
-description = "Native screenshot, annotation and screen recorder for Hyprland"
+description = "Native screenshot, annotation and screen recorder for Hyprland, macOS and Windows"
 license = "Apache-2.0"
 repository = "https://github.com/yuukinoe/jushot"
 readme = "README.md"
 
 [dependencies]
 gtk4 = { version = "0.9", features = ["v4_8"] }
-gtk4-layer-shell = "0.4"
 # The `jushot --gui` window. runtime_shaders avoids needing Xcode's Metal
 # compiler on macOS; wayland/x11 only affect Linux.
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
@@ -21,11 +20,42 @@ image = "0.25"
 # Pure-Rust OCR engine; models are embedded in the executable at build time.
 ocrs = "=0.12.2"
 rten = "=0.24.0"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4-layer-shell = "0.4"
 libwayshot = { path = "vendor/libwayshot", default-features = false }
 memmap2 = "0.9"
-tempfile = "3"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = "3.6"
+cpal = "0.18"
+dirs = "6"
+getrandom = "0.3"
+xcap = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.9"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+sha2 = "0.10"
+
+[dev-dependencies]
+getrandom = "0.3"
 
 [[bin]]
 name = "jushot"

@@ -1,22 +1,27 @@
-//! Wayland screen recording. The screenshot overlay is used to choose a region;
-//! wf-recorder then captures live frames after the overlay is unmapped.
+//! Screen recording. The screenshot overlay is used to choose a region; a
+//! recorder process then captures live frames after the overlay is unmapped.
+//! That is wf-recorder on Linux and FFmpeg itself on macOS and Windows.
 //!
 //! Recording is deliberately owned by the resident GTK process. This avoids
 //! orphaned encoders and lets the status pill and --stop-recording use the same
-//! process. SIGINT allows wf-recorder to finish its container cleanly.
+//! process.
+use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use crate::state::{AppState, GlobalRect, Monitor};
 use anyhow::{bail, Context, Result};
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+use crate::wf_recorder as backend;
+#[cfg(not(target_os = "linux"))]
+use native_backend as backend;
 
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(8);
 const TERMINATE_GRACE_PERIOD: Duration = Duration::from_secs(3);
@@ -29,7 +34,7 @@ thread_local! {
 }
 
 struct Recording {
-    child: Child,
+    recorder: backend::Recorder,
     path: PathBuf,
     started: Instant,
     stopping: bool,
@@ -44,16 +49,15 @@ struct Recording {
     audio: AudioMode,
     source: Source,
     used_gpu: bool,
-    // Keep virtual PulseAudio/PipeWire modules alive until wf-recorder exits.
-    _audio_mixer: Option<AudioMixer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Source {
-    output: String,
-    geometry: Option<String>,
-    audio: AudioMode,
-    fps: u32,
+pub struct Source {
+    pub output: String,
+    /// `x,y WxH` in global coordinates, or None for the whole monitor.
+    pub geometry: Option<String>,
+    pub audio: AudioMode,
+    pub fps: u32,
     encoder: EncoderChoice,
     codec: VideoCodec,
     countdown: u8,
@@ -82,20 +86,17 @@ impl VideoCodec {
     pub fn next(self) -> Self { match self { Self::H264 => Self::Hevc, Self::Hevc => Self::Av1, Self::Av1 => Self::H264 } }
     pub fn label(self) -> &'static str { match self { Self::H264 => "H264", Self::Hevc => "HEVC", Self::Av1 => "AV1" } }
     fn key(self) -> &'static str { match self { Self::H264 => "h264", Self::Hevc => "hevc", Self::Av1 => "av1" } }
-    fn gpu_codecs(self) -> (&'static str, &'static str) {
-        match self { Self::H264 => ("h264_nvenc", "h264_vaapi"), Self::Hevc => ("hevc_nvenc", "hevc_vaapi"), Self::Av1 => ("av1_nvenc", "av1_vaapi") }
-    }
-    fn software_codec(self, encoders: &str) -> Result<&'static str> {
+    pub fn software_codec(self, encoders: &str) -> Result<&'static str> {
         let options: &[&str] = match self { Self::H264 => &["libx264"], Self::Hevc => &["libx265"], Self::Av1 => &["libsvtav1", "libaom-av1"] };
         options.iter().copied().find(|name| ffmpeg_encoder_available(encoders, name))
             .with_context(|| format!("No software {} encoder found in FFmpeg", self.label()))
     }
 }
-fn ffmpeg_encoder_available(encoders: &str, name: &str) -> bool {
+pub fn ffmpeg_encoder_available(encoders: &str, name: &str) -> bool {
     encoders.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 fn ffmpeg_encoders() -> Result<String> {
-    let result = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output()
+    let result = crate::platform::command("ffmpeg").args(["-hide_banner", "-encoders"]).output()
         .context("ffmpeg not available; install ffmpeg to select an encoder")?;
     if !result.status.success() { bail!("cannot list FFmpeg encoders"); }
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
@@ -153,137 +154,85 @@ impl RecordingSettings {
     }
 }
 fn config_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|p| p.join("jushot").join("recording.conf"))
+    crate::platform::config_dir().map(|dir| dir.join("recording.conf"))
 }
 
-/// pactl's short source list contains device names in the second column.
-/// Monitor sources are desktop loopback; non-monitor sources are microphones.
-fn audio_sources(output: &str) -> Vec<String> {
-    output.lines().filter_map(|line| line.split_whitespace().nth(1).map(str::to_owned)).collect()
-}
-fn resolve_audio_device(mode: AudioMode) -> Result<Option<String>> {
-    if mode == AudioMode::Off { return Ok(None); }
-    if mode == AudioMode::Mixed { bail!("Mixed audio requires a temporary virtual sink"); }
-    let output = Command::new("pactl").args(["list", "short", "sources"]).output()
-        .context("pactl unavailable: install libpulse or select audio Off")?;
-    if !output.status.success() { bail!("cannot enumerate audio sources using pactl"); }
-    let sources = audio_sources(&String::from_utf8_lossy(&output.stdout));
-    let is_monitor = |s: &str| s.ends_with(".monitor");
-    let device = match mode {
-        AudioMode::Off => None,
-        AudioMode::Microphone => {
-            let default = Command::new("pactl").args(["get-default-source"]).output().ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-            default.filter(|d| !is_monitor(d) && sources.contains(d))
-                .or_else(|| sources.iter().find(|d| !is_monitor(d)).cloned())
-        }
-        AudioMode::Desktop => {
-            let default = Command::new("pactl").args(["get-default-sink"]).output().ok()
-                .filter(|o| o.status.success())
-                .map(|o| format!("{}.monitor", String::from_utf8_lossy(&o.stdout).trim()));
-            default.filter(|d| sources.contains(d))
-                .or_else(|| sources.iter().find(|d| is_monitor(d)).cloned())
-        }
-        AudioMode::Mixed => unreachable!("handled before source enumeration"),
-    };
-    device.map(Some).context(format!("No {} audio source found. Choose Off or configure a PipeWire/PulseAudio source", mode.label()))
-}
-
-
-/// wf-recorder can capture only one audio source. For mixed audio we route the
-/// microphone and speaker monitor to a private null sink and capture its monitor.
-/// Module IDs, not device names, are used for teardown so user devices remain untouched.
-struct AudioMixer {
-    modules: Vec<u32>,
-}
-impl Drop for AudioMixer {
-    fn drop(&mut self) {
-        for id in self.modules.iter().rev() {
-            let output = Command::new("pactl").args(["unload-module", &id.to_string()])
-                .stdin(Stdio::null()).output();
-            if !matches!(output, Ok(ref result) if result.status.success()) {
-                eprintln!("jushot: unable to unload temporary audio module {id}");
-            }
-        }
-    }
-}
-fn load_audio_module(mixer: &mut AudioMixer, name: &str, args: &[String]) -> Result<()> {
-    let output = Command::new("pactl").arg("load-module").arg(name).args(args)
-        .stdin(Stdio::null()).output().context("pactl unavailable for mixed audio")?;
-    if !output.status.success() {
-        bail!("{}: {}", name, String::from_utf8_lossy(&output.stderr).trim());
-    }
-    let id: u32 = String::from_utf8_lossy(&output.stdout).trim().parse()
-        .context("pactl did not return a module ID")?;
-    mixer.modules.push(id);
-    Ok(())
-}
-fn create_audio_mixer() -> Result<(String, AudioMixer)> {
-    // Check both sources before creating any virtual devices.
-    let mic = resolve_audio_device(AudioMode::Microphone)?.context("Microphone not available")?;
-    let desktop = resolve_audio_device(AudioMode::Desktop)?.context("Desktop audio not available")?;
-    let sink = format!("jushot_capture_{}", std::process::id());
-    let mut mixer = AudioMixer { modules: Vec::new() };
-    load_audio_module(&mut mixer, "module-null-sink", &[
-        format!("sink_name={sink}"), "sink_properties=device.description=JushotCapture".into(),
-    ]).context("Could not create the mixed-audio sink (PipeWire/PulseAudio compatibility required)")?;
-    for source in [&mic, &desktop] {
-        load_audio_module(&mut mixer, "module-loopback", &[
-            format!("source={source}"), format!("sink={sink}"), "latency_msec=60".into(),
-        ]).context("Could not connect both audio sources to the mix")?;
-    }
-    Ok((format!("{sink}.monitor"), mixer))
-}
-
-fn prepare_audio(mode: AudioMode) -> Result<(Option<String>, Option<AudioMixer>)> {
-    if mode == AudioMode::Mixed {
-        let (device, mixer) = create_audio_mixer()?;
-        Ok((Some(device), Some(mixer)))
-    } else {
-        Ok((resolve_audio_device(mode)?, None))
-    }
-}
-
+/// An FFmpeg encoder. `device` is only used by VAAPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Encoder { codec: String, device: Option<String> }
-fn candidate_gpu_encoder(encoders: &str, codec: VideoCodec, has_nvidia: bool, vaapi_device: Option<&str>) -> Option<Encoder> {
-    // Advertising a codec does not guarantee that the device can encode it.
-    let (nvenc, vaapi) = codec.gpu_codecs();
-    if has_nvidia && ffmpeg_encoder_available(encoders, nvenc) {
-        return Some(Encoder { codec: nvenc.into(), device: None });
+pub struct Encoder { pub codec: String, pub device: Option<String> }
+impl Encoder {
+    fn is_hardware(&self) -> bool {
+        ["_nvenc", "_vaapi", "_qsv", "_amf", "_videotoolbox"].iter().any(|kind| self.codec.ends_with(kind))
     }
-    if let Some(device) = vaapi_device {
-        if ffmpeg_encoder_available(encoders, vaapi) {
-            return Some(Encoder { codec: vaapi.into(), device: Some(device.into()) });
-        }
-    }
-    None
-}
-fn gpu_encoder(encoders: &str, codec: VideoCodec) -> Option<Encoder> {
-    let nvidia = Command::new("nvidia-smi").arg("-L").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    let device = ["/dev/dri/renderD128", "/dev/dri/renderD129", "/dev/dri/renderD130"].iter()
-        .find(|p| fs::OpenOptions::new().read(true).write(true).open(p).is_ok()).copied();
-    candidate_gpu_encoder(encoders, codec, nvidia, device)
 }
 fn resolve_encoder(choice: EncoderChoice, codec: VideoCodec) -> Result<Encoder> {
     let encoders = ffmpeg_encoders()?;
     if choice != EncoderChoice::Cpu {
-        if let Some(enc) = gpu_encoder(&encoders, codec) { return Ok(enc); }
+        if let Some(enc) = backend::gpu_encoder(&encoders, codec) { return Ok(enc); }
         if choice == EncoderChoice::Gpu { bail!("No GPU {} encoder candidate detected; switch encoder to Auto or CPU", codec.label()); }
     }
     Ok(Encoder { codec: codec.software_codec(&encoders)?.into(), device: None })
+}
+
+/// Connects the settings and monitor layout to `ffmpeg_recorder`.
+#[cfg(not(target_os = "linux"))]
+mod native_backend {
+    use super::*;
+    use crate::ffmpeg_recorder::{encoder_args, encoder_works, Plan, Region};
+    use crate::platform::{audio, capture};
+    pub use crate::ffmpeg_recorder::Recorder;
+
+    pub const LOG_NAME: &str = "ffmpeg-recorder.log";
+
+    pub fn check(source: &Source) -> Result<()> {
+        audio::check(source.audio)
+    }
+
+    pub fn gpu_encoder(encoders: &str, codec: VideoCodec) -> Option<Encoder> {
+        let kinds: &[&str] = if cfg!(target_os = "macos") { &["videotoolbox"] } else { &["nvenc", "qsv", "amf"] };
+        kinds.iter().map(|kind| format!("{}_{kind}", codec.key()))
+            .find(|name| ffmpeg_encoder_available(encoders, name) && encoder_works(name))
+            .map(|codec| Encoder { codec, device: None })
+    }
+
+    pub fn start(source: &Source, encoder: &Encoder, path: &Path, log: Option<PathBuf>) -> Result<Recorder> {
+        let monitors = crate::capture::get_monitors()?;
+        let monitor = monitors.iter().find(|monitor| monitor.name == source.output)
+            .context("The monitor to record is no longer connected")?;
+        let region = match &source.geometry {
+            None => Region { x: 0, y: 0, width: monitor.width, height: monitor.height },
+            Some(geometry) => {
+                let numbers: Vec<f64> = geometry.split([',', ' ', 'x']).filter_map(|n| n.parse().ok()).collect();
+                let &[x, y, width, height] = numbers.as_slice() else { bail!("invalid recording region {geometry}") };
+                let pixels = |value: f64| (value * monitor.scale).round() as i32;
+                Region { x: pixels(x - f64::from(monitor.x)), y: pixels(y - f64::from(monitor.y)),
+                    width: pixels(width), height: pixels(height) }
+            }
+        }.fit(monitor.width, monitor.height);
+        #[cfg(target_os = "macos")]
+        let video = {
+            let screen = capture::display_index(&source.output).context("The monitor to record is no longer connected")?;
+            crate::ffmpeg_recorder::macos_input(screen, region, source.fps)
+        };
+        #[cfg(target_os = "windows")]
+        let video = {
+            let (bounds, _) = capture::display_bounds(Some(&source.output)).context("no monitor to record")?;
+            crate::ffmpeg_recorder::windows_input((bounds.x, bounds.y), region, source.fps)
+        };
+        let mode = source.audio;
+        Recorder::start(Plan {
+            video, encoder: encoder_args(&encoder.codec, region, source.fps),
+            audio: Box::new(move || audio::open(mode)), output: path.to_owned(), log,
+        })
+    }
 }
 
 pub fn is_active() -> bool {
     STARTING.with(Cell::get) || RUNNING.with(|slot| slot.borrow().is_some())
 }
 
-/// A selected region must be entirely contained in one monitor. wf-recorder
-/// uses wlr-screencopy and cannot record one geometry across multiple outputs.
+/// A selected region must be entirely contained in one monitor. No
+/// recorder can capture one geometry across multiple outputs.
 fn source_for(monitors: &[Monitor], active_monitor: usize, selection: Option<GlobalRect>, settings: RecordingSettings) -> Result<Source> {
     if let Some((x, y, w, h)) = selection {
         if ![x, y, w, h].iter().all(|n| n.is_finite()) || w < 4.0 || h < 4.0 {
@@ -335,31 +284,14 @@ pub fn start_from_selection(state: &Rc<RefCell<AppState>>) {
             return;
         }
     };
-    match Command::new("wf-recorder").arg("--version")
-        .stdout(Stdio::null()).stderr(Stdio::null()).status()
-    {
-        Ok(status) if status.success() => {}
-        Ok(_) => {
-            notify("wf-recorder is installed but could not start correctly");
-            return;
-        }
-        Err(error) => {
-            eprintln!("jushot: wf-recorder unavailable: {error}");
-            notify("Recording requires wf-recorder. Install it first");
-            return;
-        }
-    }
-
     // Resolve resources before closing the selection overlay. A missing
     // microphone or unavailable GPU codec should never destroy the selection.
     if let Err(error) = (|| -> Result<()> {
-        if source.audio == AudioMode::Mixed {
-            resolve_audio_device(AudioMode::Microphone)?;
-            resolve_audio_device(AudioMode::Desktop)?;
-        } else { resolve_audio_device(source.audio)?; }
+        backend::check(&source)?;
         resolve_encoder(source.encoder, source.codec)?;
         Ok(())
     })() {
+        eprintln!("jushot: {error:#}");
         notify(&error.to_string());
         return;
     }
@@ -369,7 +301,7 @@ pub fn start_from_selection(state: &Rc<RefCell<AppState>>) {
     STARTING.with(|flag| flag.set(true));
     crate::finish_session(state);
     crate::pin::hide_all();
-    let app = Application::default();
+    let app = crate::platform::instance::current();
     if source.countdown == 0 {
         glib::timeout_add_local_once(Duration::from_millis(320), move || finish_start(source));
     } else {
@@ -385,7 +317,7 @@ pub fn start_from_selection(state: &Rc<RefCell<AppState>>) {
                 // finish_session() restores pins, then recording hides them.
                 // Canceling in countdown must undo that second hide.
                 crate::pin::show_all();
-                if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+                if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
                 return glib::ControlFlow::Break;
             }
             let remaining = left.get().saturating_sub(1);
@@ -408,7 +340,7 @@ fn finish_start(source: Source) {
     if CANCEL_START.with(|flag| flag.replace(false)) {
         STARTING.with(|flag| flag.set(false));
         crate::pin::show_all();
-        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
         return;
     }
     let result = start(source);
@@ -417,7 +349,7 @@ fn finish_start(source: Source) {
         eprintln!("jushot: unable to start recording: {error:#}");
         notify(&format!("Unable to start recording: {error}"));
         crate::pin::show_all();
-        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
     }
 }
 
@@ -444,12 +376,7 @@ fn create_countdown(app: &Application, output: &str, secs: u8) -> (ApplicationWi
 }
 
 fn video_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_VIDEOS_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Videos")))
-        .context("HOME is unset; cannot determine the video folder")?;
-    let path = base.join("Jushot");
+    let path = crate::platform::videos_dir().context("cannot determine the video folder")?;
     fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
     Ok(path)
 }
@@ -518,46 +445,24 @@ fn start_inner(source: Source, force_cpu: bool) -> Result<()> {
         bail!("a recording is already running");
     }
     let encoder = if force_cpu { resolve_encoder(EncoderChoice::Cpu, source.codec)? } else { resolve_encoder(source.encoder, source.codec)? };
-    let used_gpu = encoder.codec.ends_with("_nvenc") || encoder.codec.ends_with("_vaapi");
-    let (audio_device, audio_mixer) = prepare_audio(source.audio)?;
+    let used_gpu = encoder.is_hardware();
     let path = output_file()?;
-    let mut command = Command::new("wf-recorder");
-    command.arg("--output").arg(&source.output)
-        .arg("--file").arg(&path)
-        .arg("--codec").arg(&encoder.codec)
-        .arg("--framerate").arg(source.fps.to_string())
-        .arg("--pixel-format").arg("yuv420p")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    if let Some(geometry) = &source.geometry {
-        command.arg("--geometry").arg(geometry);
-    }
-    if let Some(device) = encoder.device { command.arg("--device").arg(device); }
-    if let Some(device) = audio_device { command.arg(format!("--audio={device}")); }
     // Keep the most recent encoder diagnostics, without letting an unconsumed
-    // pipe fill up and deadlock the child process.
-    let log_dir = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    if let Some(dir) = log_dir {
-        let log_path = dir.join("jushot").join("wf-recorder.log");
-        if fs::create_dir_all(log_path.parent().expect("log file has a parent")).is_ok() {
-            if let Ok(file) = fs::File::create(log_path) {
-                command.stderr(Stdio::from(file));
-            }
-        }
-    }
-    let child = command.spawn().context("failed to launch wf-recorder")?;
-    let app = Application::default();
+    // pipe fill up and deadlock the recorder.
+    let log = crate::platform::cache_dir()
+        .filter(|dir| fs::create_dir_all(dir).is_ok())
+        .map(|dir| dir.join(backend::LOG_NAME))
+        .filter(|log| fs::File::create(log).is_ok());
+    let recorder = backend::start(&source, &encoder, &path, log)?;
+    let app = crate::platform::instance::current();
     let (indicator, status, stop_button, pause_button) = create_indicator(&app, &source.output, source.audio, source.show_indicator);
     RUNNING.with(|slot| {
         *slot.borrow_mut() = Some(Recording {
-            child, path, started: Instant::now(), stopping: false,
+            recorder, path, started: Instant::now(), stopping: false,
             stop_requested: None, terminate_requested: None,
             indicator, status, stop_button, pause_button,
             paused_at: None, paused_total: Duration::ZERO, audio: source.audio,
-            source, used_gpu, _audio_mixer: audio_mixer,
+            source, used_gpu,
         });
     });
     glib::timeout_add_local(Duration::from_millis(350), move || poll(&app));
@@ -637,26 +542,26 @@ fn poll(app: &Application) -> glib::ControlFlow {
     let completed = RUNNING.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(rec) = guard.as_mut() else { return RecorderPoll::Gone; };
-        match rec.child.try_wait() {
-            Ok(Some(status)) => {
+        match rec.recorder.try_wait() {
+            Ok(Some(success)) => {
                 let rec = guard.take().expect("recording exists");
-                RecorderPoll::Completed(rec, status.success())
+                RecorderPoll::Completed(rec, success)
             }
             Ok(None) => {
                 if rec.stopping {
-                    // wf-recorder should finish the MP4 trailer after SIGINT.
+                    // The recorder should finish the MP4 trailer by itself.
                     // A hung encoder must not hold Jushot open forever.
                     match stop_action(rec.stop_requested, rec.terminate_requested, Instant::now()) {
                         StopAction::Wait => {}
                         StopAction::Terminate => {
-                            eprintln!("jushot: recorder did not stop after SIGINT; sending SIGTERM");
-                            signal_recorder(&rec.child, 15);
+                            eprintln!("jushot: recorder did not stop when asked; terminating it");
+                            rec.recorder.terminate();
                             rec.terminate_requested = Some(Instant::now());
                             rec.status.set_label("Stopping recorder…");
                         }
                         StopAction::Kill => {
                             // Repeated attempts are safe; try_wait will reap.
-                            let _ = rec.child.kill();
+                            rec.recorder.kill();
                             rec.status.set_label("Force stopping…");
                         }
                     }
@@ -713,7 +618,7 @@ fn poll(app: &Application) -> glib::ControlFlow {
                     }
                 }
                 notify("Recording failed; check the recorder log and any .failed.mp4 file");
-                eprintln!("jushot: wf-recorder failed for {}", rec.path.display());
+                eprintln!("jushot: recorder failed for {}", rec.path.display());
             } else {
                 notify(&format!("Recording saved: {}", rec.path.display()));
                 if !QUIT_AFTER_STOP.with(Cell::get) {
@@ -725,8 +630,8 @@ fn poll(app: &Application) -> glib::ControlFlow {
             // Dropping Child does NOT terminate the OS process. Stop and reap
             // it, otherwise a lost wait handle can record indefinitely.
             rec.indicator.close();
-            let _ = rec.child.kill();
-            let _ = rec.child.wait();
+            rec.recorder.kill();
+            rec.recorder.wait();
             eprintln!("jushot: could not monitor {}: {error}", rec.path.display());
             notify("Lost recorder process status; capture stopped. See terminal logs");
         },
@@ -738,8 +643,8 @@ fn poll(app: &Application) -> glib::ControlFlow {
     glib::ControlFlow::Break
 }
 
-/// Send SIGINT (equivalent to Ctrl+C) so wf-recorder flushes its MP4 trailer.
-/// Sending SIGTERM / killing the child outright can leave a corrupt MP4.
+/// Ask the recorder to finish its file. Killing it outright can leave a
+/// corrupt MP4, so that only happens after the grace periods.
 pub fn stop() {
     if STARTING.with(Cell::get) {
         CANCEL_START.with(|flag| flag.set(true));
@@ -754,38 +659,27 @@ pub fn stop() {
             rec.status.set_label("Finishing…");
             rec.stop_button.set_sensitive(false);
             rec.pause_button.set_sensitive(false);
-            // SIGCONT is required before SIGINT when the encoder is paused.
-            if rec.paused_at.take().is_some() { signal_recorder(&rec.child, 18); }
-            signal_recorder(&rec.child, 2); // SIGINT flushes the MP4 trailer
+            rec.paused_at = None;
+            rec.recorder.stop();
         }
     });
 }
 
-fn signal_recorder(child: &Child, sig: i32) -> bool {
-    #[cfg(unix)]
-    unsafe {
-        unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
-        if kill(child.id() as i32, sig) == 0 { return true; }
-        eprintln!("jushot: signal {sig} failed: {}", std::io::Error::last_os_error());
-    }
-    false
-}
-
-/// Linux SIGSTOP / SIGCONT pause the capture process. Some audio and video
-/// drivers can introduce a timestamp gap on resume; this is not frame-exact
-/// editing or muxer-level segmented pause.
+/// On Linux this suspends the capture process. Some audio and video drivers
+/// can introduce a timestamp gap on resume. FFmpeg recordings on macOS and
+/// Windows continue in a new part, which is joined without a gap.
 pub fn toggle_pause() {
     RUNNING.with(|slot| {
         let mut guard = slot.borrow_mut();
         let Some(rec) = guard.as_mut() else { return; };
         if rec.stopping { return; }
         if let Some(at) = rec.paused_at {
-            if signal_recorder(&rec.child, 18) { // SIGCONT on Linux
+            if rec.recorder.resume() {
                 rec.paused_at = None;
                 rec.paused_total += at.elapsed();
                 rec.pause_button.set_label("Pause");
             }
-        } else if signal_recorder(&rec.child, 19) { // SIGSTOP on Linux
+        } else if rec.recorder.pause() {
             rec.paused_at = Some(Instant::now());
             rec.pause_button.set_label("Resume");
         }
@@ -804,20 +698,7 @@ pub fn stop_and_quit(app: &Application) {
     }
 }
 
-pub fn notify(message: &str) {
-    // A resident process must reap notification helpers: dropping Child alone
-    // can accumulate zombie processes after repeated notifications.
-    let message = message.to_owned();
-    std::thread::spawn(move || {
-        let _ = Command::new("notify-send")
-            .arg("Jushot")
-            .arg(message)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    });
-}
+pub fn notify(message: &str) { crate::platform::notify(message); }
 
 #[cfg(test)]
 mod tests {
@@ -894,22 +775,6 @@ mod tests {
         assert_eq!(AudioMode::Mixed.next(), AudioMode::Off);
         cfg.codec = cfg.codec.next();
         assert_eq!(cfg.codec, VideoCodec::Hevc);
-    }
-
-    #[test]
-    fn gpu_encoder_selection() {
-        let formats = " V..... h264_nvenc NVIDIA\n V..... h264_vaapi VAAPI";
-        assert_eq!(candidate_gpu_encoder(formats, VideoCodec::H264, true, None).unwrap().codec, "h264_nvenc");
-        assert_eq!(candidate_gpu_encoder(formats, VideoCodec::H264, false, Some("/dev/dri/renderD128")).unwrap().codec, "h264_vaapi");
-        assert!(candidate_gpu_encoder(" V..... libx264 CPU", VideoCodec::H264, false, None).is_none());
-        assert!(candidate_gpu_encoder(formats, VideoCodec::Av1, true, None).is_none());
-        assert_eq!(VideoCodec::Av1.software_codec(" V..... libsvtav1 Encoder").unwrap(), "libsvtav1");
-    }
-
-    #[test]
-    fn parses_audio_sources() {
-        let s = audio_sources("12 alsa_output.pci.monitor PipeWire\n13 alsa_input.usb-0 PipeWire\n");
-        assert_eq!(s, vec!["alsa_output.pci.monitor".to_owned(), "alsa_input.usb-0".to_owned()]);
     }
 
     #[test]
