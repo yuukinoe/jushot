@@ -26,6 +26,16 @@
           isGraphical = true;
           gtk3 = gtk4Wayland;
         };
+        # gpui (the --gui window) needs Rust 1.100, newer than nixpkgs' default.
+        rust = pkgs.rustPackages_1_100;
+        # Opened with dlopen() by the --gui window and the Wayland client, so
+        # the linker does not record them and they need an explicit rpath.
+        dlopenLibs = [
+          pkgs.wayland
+          pkgs.vulkan-loader
+          pkgs.libglvnd
+          pkgs.libxkbcommon
+        ];
         bundledFontsConf = pkgs.makeFontsConf {
           fontDirectories = [ pkgs.dejavu_fonts ];
         };
@@ -34,11 +44,11 @@
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [
             pkg-config
-            cargo
-            rustc
-            clippy
+            rust.cargo
+            rust.rustc
+            rust.clippy
             rust-analyzer
-            rustfmt
+            rust.rustfmt
           ];
           buildInputs = with pkgs; [
             gtk4
@@ -49,6 +59,11 @@
             gdk-pixbuf
             graphene
             vulkan-loader
+            libglvnd
+            libxkbcommon
+            libxcb
+            fontconfig
+            freetype
             libgbm
             wayland
             wayland-protocols
@@ -65,14 +80,14 @@
           ];
 
           # helps pkg-config / bindgen find headers for gtk4-layer-shell-sys
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ([
             pkgs.gtk4
             pkgs.gtk4-layer-shell
             pkgs.libgbm
-          ];
+          ] ++ dlopenLibs);
         };
 
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+        packages.default = rust.rustPlatform.buildRustPackage {
           pname = "jushot-rs";
           version = "1.0.0-rc.16";
           src = ./.;
@@ -90,6 +105,10 @@
             pkgs.gdk-pixbuf
             pkgs.libgbm
             pkgs.wayland
+            pkgs.libxkbcommon
+            pkgs.libxcb
+            pkgs.fontconfig
+            pkgs.freetype
           ];
           preBuild = ''
             mkdir -p ocr-models
@@ -118,6 +137,7 @@
                 pkgs.wf-recorder
                 pkgs.ffmpeg
                 pkgs.pulseaudio
+                pkgs.xdg-utils # opens files and folders from the --gui window
               ]}
               --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" [
                 pkgs.gst_all_1.gst-plugins-base
@@ -127,6 +147,10 @@
               ]}
               --set FONTCONFIG_FILE ${bundledFontsConf}
             )
+          '';
+          # After fixup, because stripping would shrink the rpath again.
+          postFixup = ''
+            patchelf --add-rpath ${pkgs.lib.makeLibraryPath dlopenLibs} $out/bin/.jushot-wrapped
           '';
           meta = {
             mainProgram = "jushot";
