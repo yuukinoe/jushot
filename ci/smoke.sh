@@ -10,7 +10,7 @@ if [[ "$(uname)" == Darwin ]]; then
   cache="$HOME/Library/Caches/jushot"
   screen() { screencapture -x "$out/$1.png"; }
   key() { osascript -e "tell application \"System Events\" to key code $([[ $1 == enter ]] && echo 36 || echo 53)"; }
-  drag() { cliclick -w 60 "dd:$1,$2" "dm:$(( ($1+$3)/2 )),$(( ($2+$4)/2 ))" "dm:$3,$4" "du:$3,$4"; }
+  drag() { cliclick -w 60 "dd:$1,$2" "dm:$(( ($1+$3)/2 )),$(( ($2+$4)/2 ))" "dm:$3,$4" "du:$3,$4" "w:500"; }
 else
   shots="$(cygpath "$(powershell -NoProfile -c '[Environment]::GetFolderPath("MyPictures")' | tr -d '\r')")/Screenshots"
   videos="$(cygpath "$(powershell -NoProfile -c '[Environment]::GetFolderPath("MyVideos")' | tr -d '\r')")/Jushot"
@@ -36,7 +36,7 @@ mkdir -p "$config"
 printf 'audio=off\nfps=30\ncountdown=0\nencoder=cpu\ncodec=h264\nindicator=true\n' > "$config/recording.conf"
 
 # Keep the resident's messages, which a normal launch discards.
-"$jushot" --warm > "$out/resident.log" 2>&1 &
+JUSHOT_TRACE_EVENTS=1 "$jushot" --warm > "$out/resident.log" 2>&1 &
 sleep 5
 
 "$jushot" --all-monitors --output save

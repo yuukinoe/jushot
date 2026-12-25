@@ -715,6 +715,19 @@ fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usiz
             st.redraw_all();
         });
     }
+    if std::env::var_os("JUSHOT_TRACE_EVENTS").is_some() { // TEMPORARY
+        click.connect_begin(|_, _| eprintln!("click begin"));
+        click.connect_end(|_, _| eprintln!("click end"));
+        click.connect_cancel(|_, _| eprintln!("click cancel"));
+        click.connect_released(|_, _, x, y| eprintln!("click released {x} {y}"));
+        let raw = gtk::EventControllerLegacy::new();
+        raw.set_propagation_phase(gtk::PropagationPhase::Capture);
+        raw.connect_event(|_, event| {
+            eprintln!("event {:?} {:?} {:?} {}", event.event_type(), event.position(), event.modifier_state(), event.time());
+            glib::Propagation::Proceed
+        });
+        area.add_controller(raw);
+    }
     area.add_controller(click);
 
     let right_click = gtk::GestureClick::new();
