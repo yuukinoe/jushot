@@ -152,7 +152,7 @@ pub fn begin(state:&Rc<RefCell<AppState>>) {
 }
 
 fn show_controller(region:GlobalRect,monitors:Vec<Monitor>,initial:RgbaImage) {
-    let app=Application::default();
+    let app=crate::platform::instance::current();
     let window=ApplicationWindow::new(&app);
     window.set_widget_name("jushot-scroll-controller");
     window.add_css_class("jushot-scroll-controller");

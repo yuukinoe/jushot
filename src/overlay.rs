@@ -743,7 +743,7 @@ fn delayed_capture(state: &Rc<RefCell<AppState>>, seconds: u64) {
         (st.mode, st.output_mode)
     };
     crate::finish_session(state);
-    let app = gtk::Application::default();
+    let app = crate::platform::instance::current();
     glib::timeout_add_local_once(std::time::Duration::from_secs(seconds), move || {
         if mode == SessionMode::Ocr {
             app.activate_action("ocr", None);
@@ -957,7 +957,7 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
             if key == gdk::Key::h || key == gdk::Key::H {
                 drop(st);
                 crate::finish_session(&state);
-                crate::history::show(&gtk::Application::default());
+                crate::history::show(&crate::platform::instance::current());
                 return glib::Propagation::Stop;
             }
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);

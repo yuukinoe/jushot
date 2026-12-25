@@ -301,7 +301,7 @@ pub fn start_from_selection(state: &Rc<RefCell<AppState>>) {
     STARTING.with(|flag| flag.set(true));
     crate::finish_session(state);
     crate::pin::hide_all();
-    let app = Application::default();
+    let app = crate::platform::instance::current();
     if source.countdown == 0 {
         glib::timeout_add_local_once(Duration::from_millis(320), move || finish_start(source));
     } else {
@@ -317,7 +317,7 @@ pub fn start_from_selection(state: &Rc<RefCell<AppState>>) {
                 // finish_session() restores pins, then recording hides them.
                 // Canceling in countdown must undo that second hide.
                 crate::pin::show_all();
-                if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+                if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
                 return glib::ControlFlow::Break;
             }
             let remaining = left.get().saturating_sub(1);
@@ -340,7 +340,7 @@ fn finish_start(source: Source) {
     if CANCEL_START.with(|flag| flag.replace(false)) {
         STARTING.with(|flag| flag.set(false));
         crate::pin::show_all();
-        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
         return;
     }
     let result = start(source);
@@ -349,7 +349,7 @@ fn finish_start(source: Source) {
         eprintln!("jushot: unable to start recording: {error:#}");
         notify(&format!("Unable to start recording: {error}"));
         crate::pin::show_all();
-        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { Application::default().quit(); }
+        if QUIT_AFTER_STOP.with(|flag| flag.replace(false)) { crate::platform::instance::current().quit(); }
     }
 }
 
@@ -454,7 +454,7 @@ fn start_inner(source: Source, force_cpu: bool) -> Result<()> {
         .map(|dir| dir.join(backend::LOG_NAME))
         .filter(|log| fs::File::create(log).is_ok());
     let recorder = backend::start(&source, &encoder, &path, log)?;
-    let app = Application::default();
+    let app = crate::platform::instance::current();
     let (indicator, status, stop_button, pause_button) = create_indicator(&app, &source.output, source.audio, source.show_indicator);
     RUNNING.with(|slot| {
         *slot.borrow_mut() = Some(Recording {

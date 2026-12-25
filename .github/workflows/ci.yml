@@ -6,8 +6,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-env: { CARGO_PROFILE_RELEASE_DEBUG: "1" } # TEMPORARY
-
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -65,22 +63,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ci/smoke.sh "$PWD/dist/jushot/jushot.exe" "$PWD/smoke"
-      - name: TEMPORARY crash details
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"; ls -l "$cdb"
-          exe="$(cygpath -w "$PWD/dist/jushot/jushot.exe")"
-          cp target/release/jushot.pdb dist/jushot/ || true
-          (timeout 60 "$cdb" -y "$(cygpath -w "$PWD/dist/jushot")" -c "sxn av; sxd -c \"\" eh; g; .echo STACK; kc 60; r; q" "$exe" --warm > cdb.log 2>&1) &
-          sleep 15; dist/jushot/jushot.exe --annotate --output save; sleep 15
-          tail -n 120 cdb.log
-          powershell -c "Stop-Process -Name jushot,cdb -Force -ErrorAction SilentlyContinue" || true
-          GSK_RENDERER=cairo ci/smoke.sh "$PWD/dist/jushot/jushot.exe" "$PWD/smoke-cairo" || true
       - name: TEMPORARY screenshots in the log
         if: ${{ !cancelled() }}
         shell: bash
-        run: ci/show.sh smoke smoke-cairo
+        run: ci/show.sh smoke
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: smoke-windows, path: smoke, if-no-files-found: ignore }

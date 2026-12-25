@@ -42,7 +42,8 @@ sleep 5
 "$jushot" --all-monitors --output save
 check "whole desktop saved" "$shots" png 1 15
 
-"$jushot" --output save; sleep 3; screen overlay
+# The first overlay loads fonts and shaders, which is slow without a GPU.
+"$jushot" --output save; sleep 12; screen overlay
 drag 200 200 600 500
 check "dragged region saved" "$shots" png 2 10
 
@@ -70,4 +71,7 @@ for video in "$out"/*.mp4; do
   ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -of default=nw=1 "$video" || failed=1
 done
 echo "--- resident.log"; cat "$out/resident.log"
+if grep -E "CRITICAL|panicked" "$out/resident.log" >/dev/null; then
+  echo "FAILED: the resident reported errors"; failed=1
+fi
 exit $failed

@@ -76,6 +76,10 @@ pub fn place(surface: &gdk::Surface, rect: Rect, resize: bool) {
     if window.styleMask() != NSWindowStyleMask::Borderless {
         window.setStyleMask(NSWindowStyleMask::Borderless);
         window.setHasShadow(false);
+        // Otherwise AppKit takes a drag inside the window for moving it, and
+        // GTK never sees the button being released.
+        window.setMovable(false);
+        window.setMovableByWindowBackground(false);
     }
     // Overlays cover the menu bar. Pins and the recording control float above
     // normal windows on every Space, including fullscreen applications.

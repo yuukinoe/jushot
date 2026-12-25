@@ -729,7 +729,7 @@ pub fn finish_session(state: &Rc<RefCell<AppState>>) {
 }
 
 fn close_all_windows() {
-    let app = gtk::Application::default();
+    let app = crate::platform::instance::current();
     for window in app.windows() {
         window.close();
     }

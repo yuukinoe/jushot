@@ -13,6 +13,12 @@ pub fn application() -> gtk::Application {
     builder.build()
 }
 
+/// The application of this process. `gtk::Application::default()` would create
+/// another, unregistered one instead.
+pub fn current() -> gtk::Application {
+    gtk::gio::Application::default().and_downcast().expect("the application was created")
+}
+
 /// Send an action to the running resident. Returns false when none runs.
 #[cfg(target_os = "linux")]
 pub fn send(action: &str, parameter: Option<&str>) -> Result<bool> {
@@ -54,9 +60,10 @@ pub fn become_resident(app: &gtk::Application) -> Result<Option<super::ipc::Serv
     use anyhow::Context;
     let dir = super::cache_dir().context("no folder for the resident address")?;
     let server = super::ipc::serve(&dir, |(action, parameter)| {
-        gtk::glib::MainContext::default().invoke(move || {
-            let app = gtk::gio::Application::default().expect("the resident application exists");
-            app.activate_action(&action, parameter.map(|value| value.to_variant()).as_ref());
+        // Not `invoke`: until the main loop runs, that would call GTK on the
+        // thread that received the request.
+        gtk::glib::idle_add_once(move || {
+            current().activate_action(&action, parameter.map(|value| value.to_variant()).as_ref());
         });
     })?;
     if server.is_some() { app.register(None::<&gtk::gio::Cancellable>)?; }

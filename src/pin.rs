@@ -43,7 +43,7 @@ fn set_pin_position(window: &ApplicationWindow, margins: (i32, i32)) {
 }
 
 fn pinned_windows() -> Vec<gtk::Window> {
-    Application::default().windows().into_iter()
+    crate::platform::instance::current().windows().into_iter()
         .filter(|w| w.widget_name() == NAME).collect()
 }
 
@@ -63,7 +63,7 @@ pub fn show(image: RgbaImage) {
 
 pub fn show_on_monitor(image: RgbaImage, monitor_name: Option<&str>) {
     if image.width() == 0 || image.height() == 0 { return; }
-    let app = Application::default();
+    let app = crate::platform::instance::current();
     let window = ApplicationWindow::new(&app);
     window.set_widget_name(NAME);
     window.init_layer_shell();

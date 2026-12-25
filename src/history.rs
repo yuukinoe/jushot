@@ -140,7 +140,7 @@ pub fn show(app: &Application) {
                         let compare_button = gtk::Button::with_label("Compare");
                         compare_button.set_tooltip_text(Some("Open this image in comparison view; select the second image there"));
                         { let path=entry.path.clone(); compare_button.connect_clicked(move |_| {
-                            crate::compare::show(&gtk::Application::default(),Some(path.clone()),None);
+                            crate::compare::show(&crate::platform::instance::current(),Some(path.clone()),None);
                         }); }
                         h.append(&compare_button);
                         let pin_button = gtk::Button::with_label("Pin");
