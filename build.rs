@@ -1,5 +1,6 @@
 //! Fetch verified model weights at build time and embed them in the final binary.
 //! No runtime downloads or external OCR packages are used.
+use sha2::{Digest, Sha256};
 use std::{env, fs, io, path::{Path, PathBuf}, process::Command};
 
 struct Asset { name: &'static str, digest: &'static str }
@@ -9,9 +10,9 @@ const ASSETS: [Asset;2] = [
 ];
 
 fn checksum_ok(path: &Path, wanted: &str) -> io::Result<bool> {
-    let output = Command::new("sha256sum").arg(path).output()?;
-    if !output.status.success() { return Ok(false); }
-    Ok(String::from_utf8_lossy(&output.stdout).split_whitespace().next() == Some(wanted))
+    // Hashed here because macOS and Windows have no `sha256sum` program.
+    let digest = Sha256::digest(fs::read(path)?);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>() == wanted)
 }
 fn fetch_file(url: &str, destination: &Path) -> bool {
     Command::new("curl").args(["--fail", "--location", "--silent", "--show-error", "--retry", "2", "--connect-timeout", "15", "--max-time", "180", "--output"])

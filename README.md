@@ -1,6 +1,7 @@
 # jushot
 
-Screenshot, annotation, OCR, scrolling capture, comparison and screen recording tool for Hyprland.
+Screenshot, annotation, OCR, scrolling capture, comparison and screen recording tool for Hyprland,
+macOS and Windows.
 
 jushot supports multi-monitor selections, rectangles, arrows, text,
 pixelation, Gaussian blur, window-aware selection, numbered steps, and pixel color picking. Capture is handled by
@@ -25,6 +26,53 @@ Build the Nix package:
 ```sh
 nix build
 ./result/bin/jushot
+```
+
+## macOS and Windows
+
+All commands and options below work on macOS and Windows too. The differences:
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Screenshots | `~/Pictures/Screenshots` | `~/Pictures/Screenshots` | `Screenshots` in your Pictures folder |
+| Recordings | `~/Videos/Jushot` | `~/Movies/Jushot` | `Jushot` in your Videos folder |
+| Settings | `~/.config/jushot` | `~/.config/jushot` | `%APPDATA%\jushot` |
+| Recorder | wf-recorder | FFmpeg | FFmpeg |
+| GPU encoders | NVENC, VAAPI | VideoToolbox | NVENC, Quick Sync, AMF |
+
+- **FFmpeg** is needed for recording, trimming and animations:
+  `brew install ffmpeg` or `winget install Gyan.FFmpeg`.
+- **macOS permissions:** the first capture asks for *Screen & System Audio
+  Recording*. Allow it, run `jushot --quit`, and capture again. The *Mic* and
+  *Mix* audio modes also ask for the microphone. Desktop audio needs macOS 14.6.
+- **Pausing** a recording leaves no gap: the parts are joined when it stops.
+- **Shortcuts:** there is no compositor configuration to bind keys in. Use the
+  Shortcuts app on macOS (*Run Shell Script*), or a shortcut file with a
+  *Shortcut key* on Windows, to run for example `jushot --annotate`.
+- The review window cannot play the video inside when GTK was built without
+  GStreamer, which is the case for Homebrew and gvsbuild. **Open file** and
+  trimming still work.
+
+Every CI run attaches ready-to-use builds, `Jushot-macos-arm64` and
+`Jushot-windows-x86_64`. They are not signed with a developer certificate, so
+macOS and Windows warn on the first start.
+
+To build on macOS:
+
+```sh
+brew install gtk4 pkgconf ffmpeg dylibbundler
+cargo build --release          # target/release/jushot
+packaging/macos/bundle.sh      # dist/Jushot.app, with GTK inside
+```
+
+To build on Windows, install Rust (MSVC) and unpack a `GTK4_Gvsbuild_*_x64.zip`
+from [gvsbuild](https://github.com/wingtk/gvsbuild/releases) to `C:\gtk`:
+
+```powershell
+$env:PATH = "C:\gtk\bin;$env:PATH"
+$env:PKG_CONFIG_PATH = "C:\gtk\lib\pkgconfig"
+$env:LIB = "C:\gtk\lib;$env:LIB"
+packaging\windows\bundle.ps1   # dist\jushot, with GTK inside
 ```
 
 ## Usage

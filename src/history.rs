@@ -19,11 +19,7 @@ struct Entry {
     thumbnail: Option<image::RgbaImage>,
 }
 fn source_dirs() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Vec::new(); };
-    let videos = std::env::var_os("XDG_VIDEOS_DIR")
-        .map(PathBuf::from).filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join("Videos"));
-    vec![home.join("Pictures/Screenshots"), videos.join("Jushot")]
+    [crate::platform::screenshots_dir(), crate::platform::videos_dir()].into_iter().flatten().collect()
 }
 fn is_ours(path: &Path) -> bool {
     // Both output directories may contain files saved by other applications.
@@ -69,6 +65,9 @@ fn image_preview(img: image::RgbaImage) -> gtk::Picture {
     picture.set_size_request(112, 72);
     picture
 }
+#[cfg(not(target_os = "linux"))]
+fn open(path: &Path) { crate::platform::open_path(path); }
+#[cfg(target_os = "linux")]
 fn open(path: &Path) {
     let file = gtk::gio::File::for_path(path);
     if let Err(error) = gtk::gio::AppInfo::launch_default_for_uri(
@@ -80,7 +79,7 @@ fn open(path: &Path) {
 pub fn show(app: &Application) {
     // Reuse the existing window when the shortcut is pressed repeatedly.
     if let Some(existing) = app.windows().into_iter().find(|w| w.widget_name() == "jushot-history") {
-        existing.present(); return;
+        existing.present(); crate::platform::activate_app(); return;
     }
     let window = ApplicationWindow::new(app);
     window.set_widget_name("jushot-history");
@@ -105,6 +104,7 @@ pub fn show(app: &Application) {
     column.append(&status);
     window.set_child(Some(&column));
     window.present();
+    crate::platform::activate_app();
 
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || { let _ = sender.send(scan()); });

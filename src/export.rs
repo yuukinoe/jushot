@@ -5,8 +5,6 @@ use gtk::glib;
 use gtk::prelude::*;
 use image::{Rgba, RgbaImage};
 use std::cell::RefCell;
-use std::io::Cursor;
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,8 +288,7 @@ pub(crate) fn bake_annotations_cairo(
 }
 
 fn screenshot_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let dir = std::path::Path::new(&home).join("Pictures/Screenshots");
+    let dir = crate::platform::screenshots_dir().unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let base = dir.join(format!("Jushot_{ts}.png"));
@@ -351,13 +348,7 @@ fn open_in_program(img: &RgbaImage, program: &str) {
     match write_file(img) {
         Ok(path) => {
             eprintln!("saved: {}", path.display());
-            match Command::new(program)
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
+            match crate::platform::spawn_with_file(program, &path) {
                 Ok(mut child) => {
                     // Don't accumulate zombies in the long-running resident.
                     std::thread::spawn(move || { let _ = child.wait(); });
@@ -395,8 +386,10 @@ pub fn export_all_monitors(img: &RgbaImage, mode: OutputMode, open_with: Option<
 
 /// Reap wl-copy's short-lived launcher. The clipboard-owning child remains
 /// detached by wl-copy itself, so the resident Jushot does not collect zombies.
+#[cfg(target_os = "linux")]
 fn send_clipboard(data: &[u8], mime: &str) -> std::io::Result<()> {
     use std::io::Write;
+    use std::process::{Command, Stdio};
     let mut child = Command::new("wl-copy")
         .args(["--type", mime])
         .stdin(Stdio::piped())
@@ -420,12 +413,13 @@ fn send_clipboard(data: &[u8], mime: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn copy_clipboard(img: &RgbaImage) {
     // PNG encoding is expensive for large screenshots. Keep the GTK overlay
     // responsive while handing the clipboard to wl-copy.
     let image = img.clone();
     std::thread::spawn(move || {
-        let mut buf = Cursor::new(Vec::new());
+        let mut buf = std::io::Cursor::new(Vec::new());
         let result = image::DynamicImage::ImageRgba8(image)
             .write_to(&mut buf, image::ImageFormat::Png);
         match result {
@@ -437,6 +431,24 @@ pub(crate) fn copy_clipboard(img: &RgbaImage) {
                 },
             },
             Err(error) => eprintln!("jushot: clipboard PNG encoding failed: {error}"),
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn copy_clipboard(img: &RgbaImage) {
+    let image = img.clone();
+    std::thread::spawn(move || {
+        let data = arboard::ImageData {
+            width: image.width() as usize, height: image.height() as usize,
+            bytes: image.into_raw().into(),
+        };
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_image(data)) {
+            Ok(()) => notify("Copied to clipboard"),
+            Err(error) => {
+                eprintln!("jushot: image clipboard failed: {error}");
+                notify("Could not copy the image to the clipboard");
+            }
         }
     });
 }
@@ -453,15 +465,7 @@ pub(crate) fn copy_text(text: &str) {
 }
 
 pub(crate) fn notify(msg: &str) {
-    let message = msg.to_owned();
-    std::thread::spawn(move || {
-        // Wait for the short-lived notification helper; Child::drop does not
-        // wait and leaves zombies in the long-lived resident process.
-        let _ = Command::new("notify-send")
-            .args(["jushot", &message])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .status();
-    });
+    crate::platform::notify(msg);
 }
 
 #[cfg(test)]

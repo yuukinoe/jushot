@@ -8,7 +8,7 @@ use crate::state::{AppState, GlobalRect, Monitor};
 use anyhow::{anyhow, ensure, Context, Result};
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use image::RgbaImage;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -112,8 +112,7 @@ impl Frames {
 }
 
 fn output_path()->Result<PathBuf> {
-    let home=std::env::var_os("HOME").context("HOME not set")?;
-    let folder=PathBuf::from(home).join("Pictures/Screenshots");
+    let folder=crate::platform::screenshots_dir().context("cannot determine the screenshot folder")?;
     std::fs::create_dir_all(&folder)?;
     let now=chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     for index in 0..1000 {

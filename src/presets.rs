@@ -13,10 +13,7 @@ const BUILTINS: &[(&str, Target)] = &[
 ];
 
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p|p.is_absolute()) {
-        return Some(xdg.join("jushot/presets.conf"));
-    }
-    std::env::var_os("HOME").map(PathBuf::from).map(|p|p.join(".config/jushot/presets.conf"))
+    crate::platform::config_dir().map(|dir| dir.join("presets.conf"))
 }
 
 fn parse_spec(spec: &str) -> Result<Preset> {

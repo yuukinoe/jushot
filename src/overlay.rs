@@ -6,7 +6,7 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, DrawingArea, Overlay, Picture};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use crate::platform::layer::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -133,6 +133,12 @@ fn create_windows(app: &Application, count: usize) -> Vec<ApplicationWindow> {
         .collect()
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn bind_window_to_monitor(window: &ApplicationWindow, name: &str) {
+    window.set_monitor_name(name);
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn bind_window_to_monitor(window: &ApplicationWindow, connector: &str) {
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
@@ -327,11 +333,23 @@ pub fn recycle_session_windows() {
         window.set_child(None::<&gtk::Widget>);
         window.close();
     }
+    crate::platform::restore_focus();
+}
+
+/// Widget units per global unit on one monitor. Both are the same in Wayland's
+/// logical space. On Windows, GTK rounds each monitor's scale down to a whole
+/// number, so a widget covering the monitor can be larger than its global size.
+fn widget_scale(state: &AppState, mon_idx: usize) -> (f64, f64) {
+    if cfg!(target_os = "linux") { return (1.0, 1.0); }
+    let (Some(area), mon) = (state.redraw_areas.get(mon_idx), &state.monitors[mon_idx]) else { return (1.0, 1.0); };
+    if area.width() <= 0 || area.height() <= 0 { return (1.0, 1.0); }
+    (f64::from(area.width()) / mon.logical_width(), f64::from(area.height()) / mon.logical_height())
 }
 
 fn to_global(state: &AppState, mon_idx: usize, lx: f64, ly: f64) -> (f64, f64) {
     let mon = &state.monitors[mon_idx];
-    (lx + mon.x as f64, ly + mon.y as f64)
+    let (sx, sy) = widget_scale(state, mon_idx);
+    (lx / sx + mon.x as f64, ly / sy + mon.y as f64)
 }
 
 fn setup_pointer(area: &DrawingArea, state: Rc<RefCell<AppState>>, mon_idx: usize) {
@@ -1039,6 +1057,10 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
 fn draw_frame(cr: &Context, w: f64, h: f64, state: &Rc<RefCell<AppState>>, mon_idx: usize) {
     let st = state.borrow();
     let mon = &st.monitors[mon_idx];
+    // Everything below is drawn in global units.
+    let (sx, sy) = widget_scale(&st, mon_idx);
+    cr.scale(sx, sy);
+    let (w, h) = (w / sx, h / sy);
     let to_local = |gx: f64, gy: f64| (gx - mon.x as f64, gy - mon.y as f64);
 
     let live_selection = if st.tool == Tool::Selection {
