@@ -27,9 +27,6 @@ jobs:
       - name: Use the app on a real desktop
         if: ${{ !cancelled() }}
         run: ci/smoke.sh "$PWD/dist/Jushot.app/Contents/MacOS/jushot" "$PWD/smoke"
-      - name: TEMPORARY screenshots in the log
-        if: ${{ !cancelled() }}
-        run: ci/show.sh smoke
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: smoke-macos, path: smoke, if-no-files-found: ignore }
@@ -63,10 +60,6 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: ci/smoke.sh "$PWD/dist/jushot/jushot.exe" "$PWD/smoke"
-      - name: TEMPORARY screenshots in the log
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: ci/show.sh smoke
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: smoke-windows, path: smoke, if-no-files-found: ignore }

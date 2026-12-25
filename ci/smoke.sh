@@ -56,7 +56,6 @@ check "annotated capture finished with Enter" "$shots" png 3 10
 "$jushot" --output save; sleep 3; screen before-escape; key escape; sleep 1; screen after-escape
 "$jushot" --pin; sleep 3; drag 150 150 500 400; sleep 2; screen pin
 "$jushot" --history; sleep 3; screen history
-[[ "$(uname)" == Darwin ]] && { ps -o pid,pcpu,time,command -p $resident; sample jushot 1 2>/dev/null | cut -c1-160 | sed -n 20,70p; } # TEMPORARY
 
 "$jushot" --record; sleep 3; screen record
 key enter; sleep 6; screen recording
@@ -75,7 +74,6 @@ if kill -0 $gui; then echo "ok: main window open"; kill $gui; else echo "FAILED:
 for _ in $(seq 1 40); do kill -0 $resident 2>/dev/null || break; sleep 0.25; done
 if kill -0 $resident 2>/dev/null; then
   echo "FAILED: resident still runs after --quit"; failed=1
-  [[ "$(uname)" == Darwin ]] && sample jushot 2 2>/dev/null | head -80
   kill $resident
 else
   echo "ok: quit"
@@ -85,7 +83,8 @@ for video in "$out"/*.mp4; do
   ffprobe -v error -show_entries stream=codec_name,width,height:format=duration -of default=nw=1 "$video" || failed=1
 done
 echo "--- resident.log"; cat "$out/resident.log"
-if grep -E "CRITICAL|panicked" "$out/resident.log" >/dev/null; then
+# GDK for macOS miscounts frames when a window is hidden and shown again.
+if grep -E "CRITICAL|panicked" "$out/resident.log" | grep -v gdk_surface_thaw_updates; then
   echo "FAILED: the resident reported errors"; failed=1
 fi
 exit $failed
