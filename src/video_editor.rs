@@ -187,6 +187,7 @@ fn styling() {
     let css = gtk::CssProvider::new();
     css.load_from_data(r#"
         window.jushot-review { background-color: #121419; color: #e9ebef; }
+        window.jushot-review headerbar { background: #1a1d24; color: inherit; border-color: #2b2f38; }
         box.jushot-review-root { padding: 14px 16px 14px; }
         label.jushot-title { color: #eceef2; font-size: 15px; font-weight: 650; }
         label.jushot-subtitle { color: #9299a7; font-size: 11px; }
