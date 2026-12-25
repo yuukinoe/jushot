@@ -96,7 +96,6 @@ d           delayed screenshot: hide overlay, capture again after 3 seconds
 t           text
 s           numbered step
 v           switch to recording mode (from screenshot palette)
-1–6         annotation color (red, amber, green, blue, violet, white)
 Delete      remove the selected annotation
 Enter       finish according to the --output mode
 Escape      cancel
@@ -131,7 +130,7 @@ windows are selected by smallest area rather than true stacking order. Drag
 inside an annotation to move it. Drag the square corner handles to resize
 rectangles, pixelation and blur regions, or drag either arrow endpoint. Double-click
 text to edit its content, then press Enter to apply or Escape to discard.
-While selected, click a color swatch or press 1–6 to recolor an annotation.
+While selected, pick a color in the color picker to recolor an annotation.
 Text and numbered steps are movable but currently do not have resize handles.
 
 Undo/redo shortcuts are available while editing. Dragging one item is
@@ -151,7 +150,7 @@ with `Ctrl+Z`, `Ctrl+Shift+Z`, and `Ctrl+Y`, without permanent toolbar buttons.
 - **Draw** opens a tray with rectangle, arrow, text, numbered step, a pixelation
   group, and permanent redaction. The pixelation group expands to **Pixelate**
   or **Gaussian blur**.
-- **Color** opens six annotation swatches. Keyboard shortcuts `1`–`6` still work.
+- **Color** opens a color picker (shade square and hue strip) for any annotation color.
 - **Record** is available directly on the main toolbar (`V`).
 - **Output destination is a CLI argument**: `--output save`, `--output clipboard`, or
   `--output both` (default). These options are per capture, not saved in settings.

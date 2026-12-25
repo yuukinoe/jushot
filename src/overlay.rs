@@ -761,13 +761,6 @@ fn handle_toolbar_action(id: &str, state: &Rc<RefCell<AppState>>) {
         st.redraw_all();
         return;
     }
-    if let Some(index) = toolbar::color_index(id) {
-        let mut st = state.borrow_mut();
-        st.color_picker = None;
-        st.set_annotation_color(toolbar::ANNOTATION_COLORS[index]);
-        st.redraw_all();
-        return;
-    }
     if !matches!(id, "rec-fps" | "rec-codec" | "rec-encoder" | "rec-delay" | "rec-indicator") {
         state.borrow_mut().hovered_control = None;
     }
@@ -1039,12 +1032,6 @@ fn setup_keys(window: &ApplicationWindow, state: Rc<RefCell<AppState>>) -> gtk::
                 st.selected_annotation = None;
                 st.hovered_control = None;
             },
-            gdk::Key::_1 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[0]),
-            gdk::Key::_2 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[1]),
-            gdk::Key::_3 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[2]),
-            gdk::Key::_4 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[3]),
-            gdk::Key::_5 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[4]),
-            gdk::Key::_6 => st.set_annotation_color(toolbar::ANNOTATION_COLORS[5]),
             _ => {}
         }
         st.redraw_all();
@@ -1757,8 +1744,8 @@ mod tests {
         assert_eq!(super::step_text_color((0.0, 0.0, 0.0)), (1.0, 1.0, 1.0));
         assert_eq!(super::step_text_color((1.0, 0.75, 0.35)), (1.0, 1.0, 1.0));
         assert_eq!(super::step_text_color((0.31, 0.80, 0.59)), (1.0, 1.0, 1.0));
-        for pastel in &crate::toolbar::ANNOTATION_COLORS[6..] {
-            let digits = super::step_text_color(*pastel);
+        for pastel in [(0.98, 0.72, 0.78), (0.99, 0.95, 0.70), (0.72, 0.92, 0.80), (0.82, 0.76, 0.98)] {
+            let digits = super::step_text_color(pastel);
             assert!(digits.0 < 0.2, "pastel {pastel:?} needs dark digits");
         }
     }

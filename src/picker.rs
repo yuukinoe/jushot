@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn hsv_round_trips_every_palette_color() {
-        for rgb in crate::toolbar::ANNOTATION_COLORS {
+        for rgb in [crate::toolbar::DEFAULT_COLOR, (1.0, 0.75, 0.35), (0.31, 0.80, 0.59), (0.35, 0.66, 0.98), (1.0, 1.0, 1.0), (0.98, 0.72, 0.78), (0.0, 0.0, 0.0)] {
             let (h, s, v) = rgb_to_hsv(rgb);
             assert!(close(hsv_to_rgb(h, s, v), rgb), "{rgb:?}");
         }

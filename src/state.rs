@@ -590,7 +590,7 @@ impl AppState {
             annotation_drag: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            current_color: crate::toolbar::ANNOTATION_COLORS[0],
+            current_color: crate::toolbar::DEFAULT_COLOR,
             hovered_control: None,
             palette_buttons,
             color_format: ColorFormat::Hex,
@@ -1310,8 +1310,8 @@ mod tests {
         assert_eq!(moved, Annotation::Freehand { points: vec![(15.0, 5.0), (55.0, 5.0), (55.0, 45.0)], color: (1.0, 0.0, 0.0) });
         let mut state = editor_state();
         state.add_annotation(stroke);
-        state.set_annotation_color(crate::toolbar::ANNOTATION_COLORS[9]);
-        assert!(matches!(&state.annotations[0], Annotation::Freehand { color, .. } if *color == crate::toolbar::ANNOTATION_COLORS[9]));
+        state.set_annotation_color((0.72, 0.92, 0.80));
+        assert!(matches!(&state.annotations[0], Annotation::Freehand { color, .. } if *color == (0.72, 0.92, 0.80)));
     }
 
     #[test]
